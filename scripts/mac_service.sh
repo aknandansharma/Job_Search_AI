@@ -5,7 +5,7 @@
 #   scripts/mac_service.sh restart     restart it, e.g. after changing .env or the code
 #   scripts/mac_service.sh status      is it running? (and the health check)
 #   scripts/mac_service.sh logs        follow logs/app.log (Ctrl+C stops following, not the bot)
-#   scripts/mac_service.sh uninstall   stop it and remove it from login
+#   scripts/mac_service.sh uninstall   stop it (and any copy started by hand here) and remove it from login
 #
 # The bot only runs while the Mac is awake. For 24/7, run it on a server (README, "Running it 24/7").
 set -euo pipefail
@@ -116,6 +116,11 @@ case "${1:-}" in
   uninstall)
     loaded && launchctl bootout "$DOMAIN/$LABEL" || true
     rm -f "$PLIST"
+    # Also stop a copy started by hand from this folder (e.g. before the bot moves to a server).
+    for pid in $(our_bots); do
+      kill -INT "$pid" 2>/dev/null || true
+      for _ in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+    done
     echo "Stopped and removed. The bot no longer starts at login."
     ;;
   *)

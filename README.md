@@ -154,33 +154,75 @@ scripts/mac_service.sh install     # install and start (stops a copy already run
 scripts/mac_service.sh status      # running? plus the health check
 scripts/mac_service.sh restart     # after changing .env or the code
 scripts/mac_service.sh logs        # follow logs/app.log (Ctrl+C stops following, not the bot)
-scripts/mac_service.sh uninstall   # stop it and remove it from login
+scripts/mac_service.sh uninstall   # stop it (and a copy started by hand) and remove it from login
 ```
 
 The service writes its logs only to `logs/app.log` (rotated). If it can't start at all, for example because of a bad `.env`, the reason is in `logs/service.log`. macOS may ask once whether Python may access the Documents folder; allow it, because the project lives there. The bot pauses while the Mac sleeps and carries on when it wakes.
 
 ## Running it 24/7
 
-On your Mac, alerts only arrive while the Mac is awake and the bot is running. To keep it running all the time, run it on an always-on Linux machine: a small cloud VM (several cloud providers have an always-free tier; check their current terms), an old PC, or a paid VPS (about ₹300–500 a month).
+On your Mac, the bot only runs while the Mac is on and awake. To keep it running all the time, even with the laptop off, run it on an always-on Linux server. The bot needs no open ports and no domain: it talks to Telegram, MongoDB Atlas, Gmail and OpenAI only by connecting out.
 
-**With Docker** (the image runs as a normal user, keeps `.env` out of the image, and restarts itself):
+### 1. Get a server (one time)
+
+Any Ubuntu or Debian server with 1 GB of RAM or more works:
+
+- **A Google Cloud e2-micro VM** (free tier). Google's free tier includes one e2-micro VM in `us-central1`, `us-west1` or `us-east1`. You need a Google account and a card for verification.
+  1. Go to [console.cloud.google.com](https://console.cloud.google.com), open **Compute Engine → VM instances**, and click **Create instance**.
+  2. Set **Region** to `us-central1` and **Machine type** to `e2-micro`.
+  3. Under **Boot disk**, click **Change**. Pick **Ubuntu 24.04 LTS** and **Standard persistent disk** (the default "Balanced" disk is not free), with 30 GB or less.
+  4. Click **Create**. You don't need the HTTP/HTTPS firewall boxes.
+  5. Add your Mac's SSH key under **Compute Engine → Metadata → SSH keys → Add item**: paste the output of `cat ~/.ssh/id_ed25519.pub`. Google uses the last word of that line as your username on the server.
+  6. Copy the VM's **External IP** from the VM list.
+  7. Set a budget alert under **Billing → Budgets & alerts** (for example ₹100), so any charge shows up at once. Google's pricing pages differ on whether the VM's public IP address is free.
+- **Or a paid VPS** (about ₹300–500 a month). Use any provider with Ubuntu, and add your SSH key when you create it.
+
+Check that you can log in: `ssh USER@IP` (type `exit` to come back).
+
+MongoDB Atlas → **Network Access** must allow the server's IP (or `0.0.0.0/0`).
+
+### 2. Deploy (one command from your Mac)
+
+```bash
+scripts/deploy_server.sh USER@IP
+```
+
+This does the following:
+
+1. Installs Docker on the server the first time, and adds swap space on 1 GB machines.
+2. Copies the last git commit and your `.env`. Only the server user can read the `.env` copy.
+3. Builds the bot.
+4. Stops the bot on your Mac, because only one copy can poll Telegram.
+5. Starts the bot on the server and waits for its health check.
+
+From then on, it restarts by itself after a crash or a server reboot.
+
+```bash
+scripts/deploy_server.sh USER@IP status   # container state and /health
+scripts/deploy_server.sh USER@IP logs     # follow the logs; Ctrl+C stops following, not the bot
+scripts/deploy_server.sh USER@IP stop     # stop it on the server
+```
+
+**To update later:** commit your change and run `scripts/deploy_server.sh USER@IP` again. Run it again after editing `.env` too.
+
+Your profile, jobs and mails are in MongoDB, so nothing needs to be uploaded again. Don't start the bot on the Mac while the server copy runs.
+
+### By hand (without the script)
+
+**With Docker:**
 
 1. Install Docker and the Compose plugin on the server.
-2. Copy the project folder to the server, and copy `.env` separately over a secure channel (for example `scp`). Never commit `.env`.
-3. In MongoDB Atlas → **Network Access**, add the server's public IP (or `0.0.0.0/0`).
-4. **Stop the bot on your Mac first.** Only one copy can poll Telegram.
-5. Start it:
+2. Copy the project folder there, and copy `.env` separately (for example with `scp`). Never commit `.env`.
+3. Stop the bot on your Mac.
+4. Run:
 
    ```bash
    docker compose up -d --build
    docker compose ps                         # STATUS shows "healthy" after about a minute
    curl -s http://127.0.0.1:8765/health      # {"status":"ok",...}
-   docker compose logs -f bot                # follow the logs; Ctrl+C stops following, not the bot
    ```
 
-6. To update later: copy the new code, then `docker compose up -d --build`. Your profile and jobs are in MongoDB, so nothing needs to be uploaded again.
-
-**Without Docker** (a `systemd` service on Linux), after the [Setup](#setup) steps in `/opt/job-search-ai`:
+**Without Docker** (a `systemd` service), after the [Setup](#setup) steps in `/opt/job-search-ai`:
 
 ```ini
 # /etc/systemd/system/job-search-ai.service
@@ -200,7 +242,7 @@ User=jobsearch
 WantedBy=multi-user.target
 ```
 
-Then `sudo systemctl enable --now job-search-ai` and `journalctl -u job-search-ai -f` for the logs.
+Then run `sudo systemctl enable --now job-search-ai`. To follow the logs, run `journalctl -u job-search-ai -f`.
 
 ## Tests
 
@@ -226,7 +268,8 @@ app/
   db/                  MongoDB client, indexes, repositories
   models/              pydantic schemas
 prompts/               AI prompts
-scripts/mac_service.sh run the bot in the background on macOS (launchd)
+scripts/mac_service.sh   run the bot in the background on macOS (launchd)
+scripts/deploy_server.sh deploy and manage the bot on a Linux server (24/7)
 tests/
 Dockerfile, docker-compose.yml
 ```
