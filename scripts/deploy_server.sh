@@ -46,11 +46,17 @@ case "$ACTION" in
 
     echo "2/6 Installing Docker on the server (first time only)"
     remote "command -v docker >/dev/null 2>&1 || (curl -fsSL https://get.docker.com | $SUDO sh)" >/dev/null
-    # 1 GB machines (free-tier VMs) need swap space to build the image.
-    remote "if [ \"\$(awk '/MemTotal/ {print int(\$2/1024)}' /proc/meminfo)\" -lt 2000 ] && [ -z \"\$(swapon --show)\" ]; then
-              $SUDO fallocate -l 2G /swapfile && $SUDO chmod 600 /swapfile && $SUDO mkswap /swapfile >/dev/null \
-              && $SUDO swapon /swapfile && echo '/swapfile none swap sw 0 0' | $SUDO tee -a /etc/fstab >/dev/null \
-              && echo '   added 2 GB swap'; fi"
+    # 1 GB machines (free-tier VMs) need swap space to build the image. /proc/swaps has only its
+    # header line when no swap is on (swapon itself isn't on a normal user's PATH on Debian).
+    remote "set -e
+      if [ \"\$(awk '/MemTotal/ {print int(\$2/1024)}' /proc/meminfo)\" -lt 2000 ] && [ \"\$(wc -l < /proc/swaps)\" -le 1 ]; then
+        if [ ! -e /swapfile ]; then
+          $SUDO fallocate -l 2G /swapfile && $SUDO chmod 600 /swapfile && $SUDO mkswap /swapfile >/dev/null
+        fi
+        $SUDO swapon /swapfile
+        grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' | $SUDO tee -a /etc/fstab >/dev/null
+        echo '   swap on: 2 GB'
+      fi"
 
     echo "3/6 Copying the code (last commit) and .env"
     # Replace the old code (so files deleted here are deleted there too); the server's .env is overwritten next.
