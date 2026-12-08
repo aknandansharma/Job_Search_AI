@@ -1,0 +1,19 @@
+python-telegram-bot[job-queue]==22.8
+openai==3.66.0
+pdfplumber==0.11.11
+httpx==0.28.1  # python-telegram-bot 22.8 requires httpx<0.29
+pymongo==4.20.2
+pydantic==2.14.4
+pydantic-settings==2.16.4
+python-dotenv==1.2.4
+tenacity==9.2.1
+beautifulsoup4==4.15.0
+# cryptography comes in via pdfplumber -> pdfminer.six. 48.0.1 is the last release with an
+# Intel-Mac wheel; newer ones must be compiled with Rust on Intel Macs.
+cryptography==48.0.1; sys_platform == "darwin" and platform_machine == "x86_64"
+# Phase 6
+fastapi==0.165.2
+uvicorn==0.56.0
+# Dev
+pytest
+pytest-asyncio
