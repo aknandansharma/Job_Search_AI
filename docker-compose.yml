@@ -1,0 +1,26 @@
+services:
+  bot:
+    build: .
+    image: job-search-ai:latest
+    container_name: job-search-ai
+    env_file: .env
+    environment:
+      HEALTH_HOST: 0.0.0.0
+      HEALTH_PORT: "8765"
+      LOG_FORMAT: json
+    ports:
+      # Health check for this machine only. Remove "127.0.0.1:" only if an outside monitor must reach it.
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - bot-data:/app/data
+      - bot-logs:/app/logs
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+volumes:
+  bot-data:
+  bot-logs:

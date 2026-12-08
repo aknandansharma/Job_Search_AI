@@ -1,0 +1,417 @@
+"""Telegram message text (HTML parse mode) and keyboards."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from html import escape
+from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+from app.models.job import Job, JobStatus
+from app.models.mail import MailCategory, MailStatus, StoredMail
+from app.models.profile import Profile
+from app.services.mail_sender import reply_subject
+
+if TYPE_CHECKING:
+    from app.services.job_search import SearchOutcome
+
+WELCOME_TEXT = (
+    "👋 <b>Hi! I'm your Job Search AI assistant.</b>\n\n"
+    "Here's how to start:\n"
+    "1. Send me your resume as a <b>PDF</b>. I'll read your roles, skills and experience.\n"
+    "2. Check the result with /profile and fix anything with the /set commands.\n"
+    "3. Send /jobs to see new matching jobs now. Job alerts then arrive on their own "
+    "every few hours (/alerts).\n"
+    "4. Recruiter mails from your Gmail are summarised here, with AI reply drafts that are "
+    "only sent when you tap Send (/mail).\n\n"
+    "Send /help to see all commands."
+)
+
+HELP_TEXT = (
+    "<b>Commands</b>\n\n"
+    "📄 <i>Send a PDF</i>: parse your resume\n"
+    "/profile: show your profile\n"
+    "/setrole Full Stack Developer, Node.js Developer: replace roles\n"
+    "/setexp 3: set years of experience\n"
+    "/setskills Node.js, React, MongoDB: replace skills\n"
+    "/setlocation Kolkata, Bengaluru, Remote: replace locations\n"
+    "/jobs: search for new matching jobs now\n"
+    "/saved: list the jobs you saved\n"
+    "/alerts on|off: automatic job alerts\n"
+    "/mail on|off: recruiter-mail alerts from Gmail\n"
+    "/stats: jobs and mail counts\n"
+    "/cancel: stop editing a reply draft\n"
+    "/help: show this list"
+)
+
+# Shown in Telegram's command menu (owner's chat only).
+BOT_COMMANDS: list[tuple[str, str]] = [
+    ("jobs", "Search for new matching jobs now"),
+    ("saved", "List saved jobs"),
+    ("alerts", "Job alerts on or off"),
+    ("mail", "Recruiter-mail alerts on or off"),
+    ("stats", "Jobs and mail counts"),
+    ("profile", "Show your profile"),
+    ("setrole", "Replace roles (comma-separated)"),
+    ("setexp", "Set years of experience"),
+    ("setskills", "Replace skills (comma-separated)"),
+    ("setlocation", "Replace locations (comma-separated)"),
+    ("help", "List commands"),
+    ("start", "Welcome and quick guide"),
+]
+
+NO_PROFILE_TEXT = "No profile yet. Send me your resume as a PDF to create one."
+
+
+def _join(items: list[str]) -> str:
+    return escape(", ".join(items)) if items else "<i>not set</i>"
+
+
+def _years(value: float) -> str:
+    return f"{value:g} year" + ("" if value == 1 else "s")
+
+
+def format_profile(profile: Profile, tz: ZoneInfo, header: str = "👤 <b>Your profile</b>") -> str:
+    exp = _years(profile.total_experience_years)
+    if profile.min_exp is not None and profile.max_exp is not None:
+        exp += f" (searching {profile.min_exp}–{profile.max_exp} yrs)"
+    lines = [
+        header,
+        "",
+        f"<b>Name:</b> {escape(profile.name) if profile.name else '<i>not set</i>'}",
+        f"🧑‍💻 <b>Experience:</b> {exp}",
+        f"🎯 <b>Roles:</b> {_join(profile.primary_roles)}",
+        f"🛠 <b>Skills:</b> {_join(profile.skills)}",
+        f"🔑 <b>Keywords:</b> {_join(profile.keywords)}",
+        f"📍 <b>Locations:</b> {_join(profile.preferred_locations)}",
+        f"🔔 <b>Job alerts:</b> {'on' if profile.alerts_enabled else 'off'}",
+        f"📬 <b>Mail alerts:</b> {'on' if profile.mail_enabled else 'off'}",
+    ]
+    if profile.updated_at:
+        lines.append(f"🕒 <b>Updated:</b> {profile.updated_at.astimezone(tz):%d %b %Y, %H:%M %Z}")
+    lines += ["", "<i>Change anything with /setrole, /setexp, /setskills or /setlocation.</i>"]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- jobs (Phase 2)
+
+JOB_CALLBACK_PREFIX = "job"
+# Callback data is "job:<code>:<fingerprint>", always under Telegram's 64-byte limit.
+STATUS_CODES: dict[str, JobStatus] = {"s": JobStatus.SAVED, "n": JobStatus.NOT_RELEVANT, "a": JobStatus.APPLIED}
+_BUTTONS: list[tuple[str, JobStatus, str]] = [
+    ("s", JobStatus.SAVED, "⭐ Save"),
+    ("n", JobStatus.NOT_RELEVANT, "👎 Not relevant"),
+    ("a", JobStatus.APPLIED, "✅ Applied"),
+]
+STATUS_TOASTS: dict[JobStatus, str] = {
+    JobStatus.SAVED: "Saved ⭐ (see /saved)",
+    JobStatus.NOT_RELEVANT: "Marked not relevant 👎",
+    JobStatus.APPLIED: "Marked as applied ✅",
+}
+_SOURCE_HOMES = {
+    "adzuna": "https://www.adzuna.in",
+    "remotive": "https://remotive.com",
+    "remoteok": "https://remoteok.com",
+}
+_CURRENCY_SYMBOLS = {"INR": "₹", "USD": "$", "GBP": "£", "EUR": "€"}
+
+
+def score_badge(score: int) -> str:
+    return "🟢" if score >= 75 else "🟡" if score >= 55 else "🟠"
+
+
+def _compact(value: float) -> str:
+    return f"{value:.1f}".rstrip("0").rstrip(".")
+
+
+def format_salary(job: Job) -> str | None:
+    if job.salary_text:
+        return escape(job.salary_text)
+    low, high = job.salary_min, job.salary_max
+    if not (low or high):
+        return None
+    approx = "≈" if job.salary_predicted else ""
+    if job.currency == "INR":  # Indian salaries read best in lakhs per annum
+        parts = [_compact(v / 100_000) for v in (low, high) if v]
+        return f"{approx}₹{'–'.join(dict.fromkeys(parts))} LPA"
+    symbol = _CURRENCY_SYMBOLS.get(job.currency or "", f"{job.currency or ''} ")
+    parts = [f"{_compact(v / 1000)}k" for v in (low, high) if v]
+    return f"{approx}{symbol}{'–'.join(dict.fromkeys(parts))}"
+
+
+def format_age(posted_at: datetime, now: datetime) -> str:
+    minutes = max(0, int((now - posted_at).total_seconds() // 60))
+    if minutes < 60:
+        return "just now" if minutes < 5 else f"{minutes}m ago"
+    hours = minutes // 60
+    return f"{hours}h ago" if hours < 48 else f"{hours // 24}d ago"
+
+
+def _source_link(job: Job, label: str) -> str:
+    if job.source == "company":
+        label = f"{job.company or 'Company'} careers"
+    # Remotive and Remote OK require a link back to the job's page on their site.
+    href = job.url if job.source in ("remotive", "remoteok", "company") else _SOURCE_HOMES.get(job.source)
+    return f'<a href="{escape(href, quote=True)}">{escape(label)}</a>' if href else escape(label)
+
+
+def format_job(job: Job, now: datetime, source_label: str) -> str:
+    if job.is_remote:
+        place = f"Remote ({escape(job.location)})" if job.location else "Remote"
+    else:
+        place = escape(job.location) or "Location not listed"
+    meta = [f"💰 {salary}"] if (salary := format_salary(job)) else []
+    meta += [f"🕒 posted {format_age(job.posted_at, now)}", f"via {_source_link(job, source_label)}"]
+    lines = [
+        f"{score_badge(job.score)} <b>{job.score}% match</b> · {escape(job.title)}",
+        f"🏢 {escape(job.company) or 'Company not listed'} · 📍 {place}",
+        " · ".join(meta),
+    ]
+    if job.matched_skills:
+        lines.append(f"Skills matched: {escape(', '.join(job.matched_skills))}")
+    return "\n".join(lines)
+
+
+def job_keyboard(job: Job) -> InlineKeyboardMarkup:
+    status_row = [
+        InlineKeyboardButton(
+            f"{text} ✓" if job.status == status else text,
+            callback_data=f"{JOB_CALLBACK_PREFIX}:{code}:{job.fingerprint}",
+        )
+        for code, status, text in _BUTTONS
+    ]
+    return InlineKeyboardMarkup([[InlineKeyboardButton("Open job ↗", url=job.url)], status_row])
+
+
+def format_search_summary(outcome: SearchOutcome, min_score: int) -> str:
+    counts = [f"{r.label} {r.count}" for r in outcome.reports if not (r.skipped or r.error)]
+    lines = ["🔎 <b>Job search done</b>"]
+    if counts:
+        lines.append("Fresh jobs found: " + " · ".join(counts))
+    for report in outcome.reports:
+        if report.error:
+            lines.append(f"⚠️ {escape(report.label)} failed: {escape(report.error)}")
+        elif report.skipped:
+            lines.append(f"⏭ {escape(report.label)}: {escape(report.skipped)}")
+    lines.append("")
+    if outcome.jobs:
+        shown = len(outcome.jobs)
+        lines.append(f"Showing {shown} new match{'es' if shown != 1 else ''} (score ≥ {min_score}), best first.")
+        if outcome.more_available:
+            lines.append(f"{outcome.more_available} more waiting: send /jobs again to see them.")
+    else:
+        lines.append("No new matching jobs right now. I'll only ever show you each job once.")
+    return "\n".join(lines)
+
+
+def format_saved(jobs: list[Job]) -> str:
+    if not jobs:
+        return "No saved jobs yet. Tap ⭐ Save under a job to keep it here."
+    lines = [f"⭐ <b>Saved jobs</b> ({len(jobs)})", ""]
+    for number, job in enumerate(jobs, start=1):
+        title = escape(job.title[:80])
+        where = "Remote" if job.is_remote else escape(job.location.split(",")[0]) or "?"
+        company = escape(job.company[:40]) or "Company not listed"
+        lines.append(
+            f'{number}. <a href="{escape(job.url, quote=True)}">{title}</a> · {company} · {where} · {job.score}%'
+        )
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- job alerts (Phase 3)
+
+
+def format_interval(hours: float) -> str:
+    if hours < 1:
+        minutes = max(1, round(hours * 60))
+        return f"{minutes} minute" + ("" if minutes == 1 else "s")
+    return f"{hours:g} hour" + ("" if hours == 1 else "s")
+
+
+def format_clock(moment: datetime, now: datetime) -> str:
+    """'21:30', 'tomorrow 07:00' or '10 Dec 07:00', in the timezone of `moment`."""
+    days = (moment.date() - now.astimezone(moment.tzinfo).date()).days
+    if days == 0:
+        return f"{moment:%H:%M}"
+    if days == 1:
+        return f"tomorrow {moment:%H:%M}"
+    return f"{moment:%d %b %H:%M}"
+
+
+def format_alert_header(outcome: SearchOutcome, min_score: int) -> str:
+    shown = len(outcome.jobs)
+    lines = [f"🔔 <b>Job alert:</b> {shown} new match{'es' if shown != 1 else ''} (score ≥ {min_score}), best first."]
+    if outcome.more_available:
+        lines.append(f"{outcome.more_available} more waiting: send /jobs to see them.")
+    if outcome.sources_failed:
+        lines.append("⚠️ Not checked this time: " + escape(", ".join(outcome.sources_failed)))
+    return "\n".join(lines)
+
+
+def format_alerts_status(
+    *,
+    enabled: bool,
+    has_roles: bool,
+    interval_hours: float,
+    next_run: datetime | None,
+    quiet_start: int,
+    quiet_end: int,
+    switched: bool = False,
+) -> str:
+    if not enabled:
+        lead = "🔕 Job alerts are now <b>off</b>." if switched else "🔕 Job alerts are <b>off</b>."
+        return f"{lead}\nTurn them on with /alerts on. /jobs still works any time."
+    lead = "🔔 Job alerts are now <b>on</b>." if switched else "🔔 Job alerts are <b>on</b>."
+    lines = [lead, f"I search every {format_interval(interval_hours)} and send only jobs you haven't seen."]
+    if not has_roles:
+        lines.append("⚠️ Set your target roles first: send your resume PDF or use /setrole.")
+    elif next_run is not None:
+        now = datetime.now(next_run.tzinfo)
+        when = "in a moment" if next_run - now < timedelta(minutes=2) else f"at {format_clock(next_run, now)}"
+        lines.append(f"Next check: {when}.")
+    if quiet_start != quiet_end:
+        lines.append(f"Quiet hours: {quiet_start:02d}:00–{quiet_end:02d}:00. Jobs found then wait for the morning.")
+    lines.append("Turn off with /alerts off.")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- mail alerts and drafts (Phases 4-5)
+
+MAIL_CALLBACK_PREFIX = "mail"
+# Callback data: "mail:<d|i|e|c>:<key>" or "mail:s:<key>:<draft version>", all under 64 bytes.
+MAIL_CATEGORY_LABELS: dict[str, tuple[str, str]] = {
+    MailCategory.INTERVIEW: ("🗓", "Interview"),
+    MailCategory.ASSESSMENT: ("📝", "Assessment"),
+    MailCategory.SHORTLISTED: ("🎯", "Shortlisted"),
+    MailCategory.OFFER: ("🎉", "Offer"),
+    MailCategory.REJECTION: ("📭", "Application update"),
+    MailCategory.OTHER: ("📩", "Recruiter mail"),
+}
+DRAFT_RULE = "──────────"
+
+
+def format_mail_alert(mail: StoredMail, tz: ZoneInfo) -> str:
+    emoji, label = MAIL_CATEGORY_LABELS.get(mail.category, MAIL_CATEGORY_LABELS[MailCategory.OTHER])
+    sender = f"{escape(mail.from_name)} ({escape(mail.from_addr)})" if mail.from_name else escape(mail.from_addr)
+    received = mail.received_at.astimezone(tz)
+    meta = f"🕒 {format_clock(received, datetime.now(tz))}"
+    if mail.needs_reply:
+        meta += " · ↩️ reply needed"
+    lines = [f"{emoji} <b>{label}</b> · {sender}", f"<b>Subject:</b> {escape(mail.subject) or '(no subject)'}"]
+    if mail.summary:
+        lines.append(f"<i>{escape(mail.summary)}</i>")
+    return "\n".join([*lines, meta])
+
+
+def mail_alert_keyboard(mail: StoredMail) -> InlineKeyboardMarkup:
+    draft = InlineKeyboardButton("✍️ Draft reply", callback_data=f"{MAIL_CALLBACK_PREFIX}:d:{mail.key}")
+    if mail.status == MailStatus.IGNORED:
+        return InlineKeyboardMarkup([[draft]])
+    return InlineKeyboardMarkup([[draft, InlineKeyboardButton("🙈 Ignore", callback_data=f"{MAIL_CALLBACK_PREFIX}:i:{mail.key}")]])
+
+
+def format_draft(mail: StoredMail, placeholders: list[str]) -> str:
+    lines = [
+        f"✍️ <b>Reply draft</b> (version {mail.draft_version})",
+        f"<b>To:</b> {escape(mail.reply_address)}",
+        f"<b>Subject:</b> {escape(reply_subject(mail.subject))}",
+        DRAFT_RULE,
+        escape(mail.draft),
+        DRAFT_RULE,
+    ]
+    if placeholders:
+        lines.append(
+            "⚠️ Fill these in before sending: "
+            + escape(", ".join(placeholders))
+            + "\nTap ✏️ Edit and tell me, for example: <i>I'm free Thu/Fri after 6 pm</i>."
+        )
+    lines.append("Nothing is sent until you tap ✅ Send.")
+    return "\n".join(lines)
+
+
+def draft_keyboard(mail: StoredMail) -> InlineKeyboardMarkup:
+    prefix = f"{MAIL_CALLBACK_PREFIX}:%s:{mail.key}"
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ Send", callback_data=f"{prefix % 's'}:{mail.draft_version}"),
+                InlineKeyboardButton("✏️ Edit", callback_data=prefix % "e"),
+                InlineKeyboardButton("❌ Cancel", callback_data=prefix % "c"),
+            ]
+        ]
+    )
+
+
+GMAIL_SETUP_TEXT = (
+    "📭 Gmail isn't set up yet.\n"
+    "1. Turn on 2-Step Verification for your Google account.\n"
+    "2. Create an app password at myaccount.google.com/apppasswords.\n"
+    "3. Put GMAIL_ADDRESS and GMAIL_APP_PASSWORD in .env and restart me.\n"
+    "IMAP must be on in Gmail settings (Forwarding and POP/IMAP)."
+)
+
+
+def format_mail_status(
+    *,
+    enabled: bool,
+    address: str,
+    minutes: float,
+    last_check: datetime | None,
+    tz: ZoneInfo,
+    switched: bool = False,
+    pending: int = 0,
+) -> str:
+    state = "now " if switched else ""
+    if not enabled:
+        return f"🔕 Mail alerts are {state}<b>off</b>. Turn them on with /mail on."
+    lines = [
+        f"📬 Mail alerts are {state}<b>on</b> for {escape(address)}.",
+        f"I check your inbox every {format_interval(minutes / 60)}. Mails stay unread in Gmail.",
+        "Only likely recruiter mails go to the AI; newsletters and job-portal blasts are skipped.",
+    ]
+    if last_check:
+        lines.append(f"Last check: {format_clock(last_check.astimezone(tz), datetime.now(tz))}.")
+    elif switched:
+        lines.append("Checking now…")
+    if pending:
+        lines.append(f"⏳ {pending} mail{'s' if pending != 1 else ''} waiting for AI credits; sorted as soon as the AI works.")
+    lines.append("Turn off with /mail off.")
+    return "\n".join(lines)
+
+
+def _alerted(mails: dict[str, int]) -> int:
+    not_alerted = (MailStatus.SKIPPED.value, MailStatus.PENDING.value)
+    return sum(n for status, n in mails.items() if status not in not_alerted)
+
+
+def format_stats(
+    *,
+    jobs: dict[str, int],
+    mails: dict[str, int],
+    ai_calls_today: int,
+    last_job_run: datetime | None,
+    last_mail_check: datetime | None,
+    tz: ZoneInfo,
+) -> str:
+    seen = sum(jobs.get(s.value, 0) for s in JobStatus if s != JobStatus.NEW)
+    now = datetime.now(tz)
+    lines = [
+        "📊 <b>Stats</b> (jobs are kept for 60 days)",
+        "",
+        f"💼 Jobs found: {sum(jobs.values())} · shown to you: {seen}",
+        f"⭐ Saved: {jobs.get(JobStatus.SAVED.value, 0)} · ✅ Applied: {jobs.get(JobStatus.APPLIED.value, 0)}"
+        f" · 👎 Not relevant: {jobs.get(JobStatus.NOT_RELEVANT.value, 0)}",
+        f"📬 Recruiter mails: {sum(mails.values())} · alerted: {_alerted(mails)}"
+        f" · replied: {mails.get(MailStatus.SENT.value, 0)}",
+        f"🤖 AI calls today: {ai_calls_today}",
+    ]
+    times = []
+    if last_job_run:
+        times.append(f"last job search {format_clock(last_job_run.astimezone(tz), now)}")
+    if last_mail_check:
+        times.append(f"last mail check {format_clock(last_mail_check.astimezone(tz), now)}")
+    if times:
+        lines.append("🕒 " + " · ".join(times))
+    return "\n".join(lines)
