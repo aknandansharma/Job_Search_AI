@@ -15,13 +15,20 @@ DATA_DIR = ROOT_DIR / "data"
 LOGS_DIR = ROOT_DIR / "logs"
 PROMPTS_DIR = ROOT_DIR / "prompts"
 
-# Public career boards checked on 2026-12-08 to have jobs in India. Format: ats:board[=Display Name].
+# Public career boards checked on 2026-12-08/09 to have jobs in India. Format: ats:board[=Display Name].
 DEFAULT_COMPANY_BOARDS = (
     "lever:paytm,lever:meesho,lever:zeta,lever:cred=CRED,"
     "greenhouse:databricks,greenhouse:stripe,greenhouse:rubrik=Rubrik,greenhouse:gitlab=GitLab,"
     "greenhouse:hackerrank=HackerRank,greenhouse:groww,greenhouse:airbnb,greenhouse:coinbase,"
-    "greenhouse:druva,ashby:atlan,ashby:notion"
+    "greenhouse:druva,ashby:atlan,ashby:notion,"
+    "greenhouse:okta,greenhouse:mongodb=MongoDB,greenhouse:sigmoid,greenhouse:highradius=HighRadius,"
+    "lever:hevodata=Hevo Data,greenhouse:inmobi=InMobi,ashby:supabase,greenhouse:zenoti,greenhouse:fivetran,"
+    "greenhouse:elastic,ashby:snowflake,lever:mindtickle=MindTickle,ashby:airwallex,greenhouse:twilio,"
+    "greenhouse:agoda,lever:nium,greenhouse:glance,ashby:clickhouse=ClickHouse,lever:fampay=FamPay,"
+    "greenhouse:newrelic=New Relic,greenhouse:datadog,greenhouse:singlestore=SingleStore,"
+    "greenhouse:observeai=Observe.AI,greenhouse:mixpanel,greenhouse:yugabyte=YugabyteDB"
 )
+JSEARCH_DATE_WINDOWS = {"today": 24, "3days": 72, "week": 168}  # JSearch date_posted -> max job age in hours
 
 
 class Settings(BaseSettings):
@@ -50,8 +57,14 @@ class Settings(BaseSettings):
     adzuna_app_id: str = ""
     adzuna_app_key: SecretStr = SecretStr("")
     adzuna_country: str = "in"
-    jsearch_enabled: bool = False
+    # JSearch (Google for Jobs: LinkedIn, Naukri, Indeed, Glassdoor...). Needs a free RAPIDAPI_KEY.
+    # The free plan has 200 requests a month; the limits below keep the bot inside it.
+    jsearch_enabled: bool = True
     rapidapi_key: SecretStr = SecretStr("")
+    jsearch_monthly_limit: int = 190
+    jsearch_daily_limit: int = 6
+    jsearch_queries_per_run: int = 1
+    jsearch_date_posted: str = "3days"  # today | 3days | week
     job_search_interval_hours: float = 6
     min_score: int = 40
     company_boards: str = DEFAULT_COMPANY_BOARDS
@@ -65,6 +78,8 @@ class Settings(BaseSettings):
     gmail_address: str = ""
     gmail_app_password: SecretStr = SecretStr("")
     mail_check_minutes: float = 15
+    # Apply by email: at most this many application emails a day (protects your Gmail reputation).
+    apply_daily_limit: int = 15
 
     # App
     log_level: str = "INFO"
@@ -133,9 +148,25 @@ class Settings(BaseSettings):
             raise ValueError("intervals must be greater than 0")
         return value
 
+    @field_validator("jsearch_date_posted")
+    @classmethod
+    def _valid_date_posted(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in JSEARCH_DATE_WINDOWS:
+            raise ValueError("JSEARCH_DATE_POSTED must be today, 3days or week")
+        return value
+
+    @field_validator("jsearch_monthly_limit", "jsearch_daily_limit", "jsearch_queries_per_run", "apply_daily_limit")
+    @classmethod
+    def _not_negative(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("limits can't be negative")
+        return value
+
     @property
     def tz(self) -> ZoneInfo:
         return ZoneInfo(self.timezone)
+
 
     @property
     def gmail_configured(self) -> bool:

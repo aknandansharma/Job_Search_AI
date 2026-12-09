@@ -30,6 +30,7 @@ from app.bot.auth import owner_only
 from app.bot.formatters import (
     GMAIL_SETUP_TEXT,
     MAIL_CALLBACK_PREFIX,
+    MENU_LABELS,
     draft_keyboard,
     format_clock,
     format_draft,
@@ -52,6 +53,7 @@ EDITING = 1
 EDIT_KEY = "edit_mail_key"
 EDIT_TIMEOUT_SECONDS = 600
 _KEY = r"[0-9a-f]{40}"
+MENU_TEXT = filters.Text(list(MENU_LABELS))  # menu buttons keep working mid-edit
 
 
 def _parts(update: Update) -> list[str]:
@@ -117,6 +119,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             last_job_run=scheduler.last_run(await services.state.get(LAST_RUN_KEY)),
             last_mail_check=scheduler.last_run(await services.state.get(LAST_CHECK_KEY)),
             tz=settings.tz,
+            applications=await services.applications.count_applied() if services.applications else None,
         ),
         parse_mode=ParseMode.HTML,
     )
@@ -322,7 +325,7 @@ def build_edit_conversation() -> ConversationHandler:
         return ConversationHandler(
             entry_points=[CallbackQueryHandler(edit_button, pattern=rf"^{MAIL_CALLBACK_PREFIX}:e:{_KEY}$")],
             states={
-                EDITING: [MessageHandler(filters.TEXT & ~filters.COMMAND, edit_instructions)],
+                EDITING: [MessageHandler(filters.TEXT & ~filters.COMMAND & ~MENU_TEXT, edit_instructions)],
                 ConversationHandler.TIMEOUT: [TypeHandler(Update, edit_timeout)],
             },
             fallbacks=[CommandHandler("cancel", edit_cancel)],

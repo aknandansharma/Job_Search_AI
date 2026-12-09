@@ -11,7 +11,7 @@ from telegram.constants import ChatAction, ParseMode
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from app.bot.auth import owner_only
-from app.bot.formatters import HELP_TEXT, NO_PROFILE_TEXT, WELCOME_TEXT, format_profile
+from app.bot.formatters import HELP_TEXT, NO_PROFILE_TEXT, WELCOME_TEXT, format_profile, main_menu
 from app.config import DATA_DIR
 from app.models.profile import LIST_LIMITS, clean_list, parse_years
 from app.services.ai_client import AIError
@@ -20,7 +20,8 @@ from app.services.resume_parser import ResumeError, parse_resume, validate_uploa
 
 logger = logging.getLogger(__name__)
 
-RESUME_PATH = DATA_DIR / "resume.pdf"
+RESUME_PATH = DATA_DIR / "resume.pdf"  # only read once, to move an older local copy into MongoDB
+SAVED_NOTE = "\n\n📎 Your resume PDF is saved: I attach it when you apply by email."
 
 
 def _command_argument(update: Update) -> str:
@@ -36,12 +37,12 @@ async def _reply(update: Update, text: str) -> None:
 
 @owner_only
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await _reply(update, WELCOME_TEXT)
+    await update.effective_message.reply_text(WELCOME_TEXT, parse_mode=ParseMode.HTML, reply_markup=main_menu())
 
 
 @owner_only
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await _reply(update, HELP_TEXT)
+    await update.effective_message.reply_text(HELP_TEXT, parse_mode=ParseMode.HTML, reply_markup=main_menu())
 
 
 @owner_only
@@ -72,24 +73,27 @@ async def handle_resume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     telegram_file = await document.get_file()
     pdf_bytes = bytes(await telegram_file.download_as_bytearray())
     digest = hashlib.sha256(pdf_bytes).hexdigest()
+    # Keep the PDF first (in MongoDB, so the server has it too): applications attach it even if parsing fails.
+    await services.files.save_resume(pdf_bytes, document.file_name or "resume.pdf", digest)
 
     existing = await services.profiles.get()
     if existing and existing.resume_sha256 == digest:  # FR-04: don't spend an AI call on the same file
         await status.edit_text(
             "This is the same resume I already parsed, so I kept your profile as it is. "
-            "Send /profile to see it."
+            "Send /profile to see it." + SAVED_NOTE
         )
         return
 
     try:
         parsed = await parse_resume(pdf_bytes, services.ai, today=datetime.now(services.settings.tz).date())
-    except (ResumeError, AIError) as exc:
+    except ResumeError as exc:
         logger.info("Resume not parsed: %s", type(exc).__name__)
         await status.edit_text(exc.user_message)
         return
-
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    RESUME_PATH.write_bytes(pdf_bytes)
+    except AIError as exc:
+        logger.info("Resume not parsed: %s", type(exc).__name__)
+        await status.edit_text(exc.user_message + SAVED_NOTE + " Your profile stays as it is until the AI can read it.")
+        return
 
     profile = await services.profiles.save_parsed(
         chat_id=update.effective_chat.id,

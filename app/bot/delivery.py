@@ -7,9 +7,9 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from telegram import Bot, LinkPreviewOptions, Message
+from telegram import Bot, InlineKeyboardMarkup, LinkPreviewOptions, Message
 from telegram.constants import ParseMode
-from telegram.error import RetryAfter, TelegramError
+from telegram.error import BadRequest, RetryAfter, TelegramError
 
 from app.bot.formatters import format_job, format_mail_alert, job_keyboard, mail_alert_keyboard
 from app.models.job import Job
@@ -34,19 +34,30 @@ async def send_message(bot: Bot, **kwargs: Any) -> Message:
         return await bot.send_message(**kwargs)
 
 
+def _buttons_only(job: Job) -> InlineKeyboardMarkup:
+    """The job's keyboard without link buttons (Telegram refuses a message if one link looks invalid)."""
+    rows = [[b for b in row if not b.url] for row in job_keyboard(job).inline_keyboard]
+    return InlineKeyboardMarkup([row for row in rows if row])
+
+
+async def send_job_card(bot: Bot, chat_id: int, job: Job, source_label: str) -> Message:
+    text = format_job(job, datetime.now(UTC), source_label)
+    try:
+        return await send_message(bot, chat_id=chat_id, text=text, reply_markup=job_keyboard(job))
+    except BadRequest as exc:
+        if "url" not in str(exc).lower():
+            raise
+        logger.info("Job %s has a link Telegram refuses; sending it without link buttons", job.job_id)
+        return await send_message(bot, chat_id=chat_id, text=text, reply_markup=_buttons_only(job))
+
+
 async def send_jobs(bot: Bot, chat_id: int, jobs: list[Job], services: Services) -> int:
     """Send each job as its own message and mark it sent. Used by /jobs and by job alerts."""
     labels = services.source_labels
-    now = datetime.now(UTC)
     sent = 0
     for job in jobs:
         try:
-            await send_message(
-                bot,
-                chat_id=chat_id,
-                text=format_job(job, now, labels.get(job.source, job.source)),
-                reply_markup=job_keyboard(job),
-            )
+            await send_job_card(bot, chat_id, job, labels.get(job.source, job.source))
         except TelegramError:
             logger.warning("Could not send job %s; it stays unsent", job.job_id, exc_info=True)
             continue

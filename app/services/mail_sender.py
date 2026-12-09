@@ -54,7 +54,10 @@ class MailSender:
         if approved_by_user is not True:
             raise SendNotApprovedError("Refusing to send: the owner has not approved this mail")
         await asyncio.to_thread(self._send, message)
-        logger.info("Reply sent (In-Reply-To recorded, %d characters)", len(message.get_content()))
+        # Never log the content; and get_content() fails on mails with attachments, so don't touch it here.
+        kind = "Reply" if message["In-Reply-To"] else "Mail"
+        attachments = sum(1 for _ in message.iter_attachments()) if message.is_multipart() else 0
+        logger.info("%s sent (%d attachment%s)", kind, attachments, "" if attachments == 1 else "s")
 
     def _send(self, message: EmailMessage) -> None:
         context = ssl.create_default_context()
