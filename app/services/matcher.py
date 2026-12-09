@@ -3,6 +3,17 @@
 score = 60 x (matched_skills / min(len(skills), 10))
       + 25 x (title contains a primary role ? 1 : best share of a role's words in the title)
       + 15 x (job's experience range fits min_exp-max_exp, or it isn't mentioned)
+
+A job from a job-alert email is only a card (title, company, place, experience), so its skills
+can't be counted against the full list. A card is scored on what it shows:
+
+score = 60 x (title contains a role, or names one of your skills ? 1 : (share of a role's words)²;
+             0 for a non-tech title)
+      + 25 x (skills named on the card / 2, at most 1)
+      + 15 x (experience fits, or isn't mentioned)
+
+Squaring a partial title match keeps "Java Developer" (half of "Node.js Developer") out, while
+"Full Stack Software Engineer" (most of "Full Stack Developer") still gets in.
 """
 
 from __future__ import annotations
@@ -13,12 +24,22 @@ from functools import lru_cache
 
 from app.models.job import Job
 from app.models.profile import Profile
+from app.sources.base import is_tech_title
 
 SKILL_WEIGHT, TITLE_WEIGHT, EXPERIENCE_WEIGHT = 60, 25, 15
 SKILL_CAP = 10
+CARD_TITLE_WEIGHT, CARD_SKILL_WEIGHT, CARD_SKILL_CAP = 60, 25, 2
 MAX_PLAUSIBLE_YEARS = 40
 
 _DOT_JS = re.compile(r"\b([a-z0-9]+)\.js\b")
+# A stack name in a post means its parts: a "MERN Developer" job asks for Node.js and React.
+_STACKS = {
+    "mern": "MongoDB Express React Node.js",
+    "mean": "MongoDB Express Angular Node.js",
+    "mevn": "MongoDB Express Vue Node.js",
+    "pern": "PostgreSQL Express React Node.js",
+}
+_STACK = re.compile(rf"\b({'|'.join(_STACKS)})\b", re.IGNORECASE)
 _WORD = re.compile(r"[a-z0-9+#]+")
 _STOPWORDS = {"and", "or", "the", "of", "a", "an", "in", "for", "with", "to", "at", "sr", "jr"}
 # "React.js" also matches "React"; other *.js bases ("next", "express") are ordinary words, so they don't.
@@ -37,6 +58,11 @@ _EXPERIENCE_PATTERNS = [
 class Match:
     score: int
     matched_skills: list[str]
+
+
+def expand_stacks(text: str) -> str:
+    """'MERN Developer' -> 'MERN (MongoDB Express React Node.js) Developer'."""
+    return _STACK.sub(lambda m: f"{m.group(0)} ({_STACKS[m.group(1).lower()]})", text)
 
 
 def canonical(text: str) -> str:
@@ -104,10 +130,26 @@ def experience_fits(job_range: tuple[int, int | None] | None, min_exp: int | Non
 
 
 def score_job(job: Job, profile: Profile) -> Match:
-    text = " ".join((job.title, job.description, " ".join(job.tags)))
+    text = expand_stacks(" ".join((job.title, job.description, " ".join(job.tags))))
     skills = matched_skills(profile.skills, text)
+    if job.is_card:
+        return _score_card(job, profile, text, skills)
     skill_part = min(len(skills) / min(len(profile.skills), SKILL_CAP), 1.0) if profile.skills else 0.0
     title_part = title_match(profile.primary_roles, job.title)
     experience_part = 1.0 if experience_fits(required_experience(text), profile.min_exp, profile.max_exp) else 0.0
     score = SKILL_WEIGHT * skill_part + TITLE_WEIGHT * title_part + EXPERIENCE_WEIGHT * experience_part
+    return Match(score=round(score), matched_skills=skills)
+
+
+def _score_card(job: Job, profile: Profile, text: str, skills: list[str]) -> Match:
+    title_part = title_match(profile.primary_roles, job.title)
+    if not is_tech_title(job.title):
+        title_part = 0.0  # "Software Development Instructor", "Real Estate Agent"
+    elif title_part < 1.0 and not matched_skills(profile.skills, expand_stacks(job.title)):
+        title_part = title_part**2
+    else:
+        title_part = 1.0
+    skill_part = min(len(skills) / CARD_SKILL_CAP, 1.0)
+    experience_part = 1.0 if experience_fits(required_experience(text), profile.min_exp, profile.max_exp) else 0.0
+    score = CARD_TITLE_WEIGHT * title_part + CARD_SKILL_WEIGHT * skill_part + EXPERIENCE_WEIGHT * experience_part
     return Match(score=round(score), matched_skills=skills)

@@ -212,10 +212,12 @@ class JobRepository:
 
     async def find_recent(self, since: datetime, statuses: list[JobStatus], limit: int = 1000) -> list[Job]:
         """Jobs posted since `since` in any of `statuses` (for the job list)."""
-        docs = await self._col.find(
-            {"status": {"$in": [s.value for s in statuses]}, "posted_at": {"$gte": since}}
-        ).to_list(limit)
-        return [Job.model_validate(d) for d in docs]
+        cursor = (
+            self._col.find({"status": {"$in": [s.value for s in statuses]}, "posted_at": {"$gte": since}})
+            .sort("posted_at", DESCENDING)
+            .limit(limit)
+        )
+        return [Job.model_validate(d) for d in await cursor.to_list(limit)]
 
     async def count_by_status(self) -> dict[str, int]:
         return {status.value: await self._col.count_documents({"status": status.value}) for status in JobStatus}
@@ -424,6 +426,21 @@ class ApplicationRepository:
             .limit(limit)
         )
         return [Application.from_document(d) for d in await cursor.to_list(limit)]
+
+    async def list_active(self, since: datetime, limit: int = 300) -> list[Application]:
+        """Applications made since `since`, newest first: the ones a new email may be about."""
+        cursor = (
+            self._col.find({"status": {"$in": [s.value for s in APPLIED_STATUSES]}, "applied_at": {"$gte": since}})
+            .sort("applied_at", DESCENDING)
+            .limit(limit)
+        )
+        return [Application.from_document(d) for d in await cursor.to_list(limit)]
+
+    async def record_update(self, fingerprint: str, category: str, at: datetime) -> None:
+        await self._col.update_one(
+            {"_id": fingerprint},
+            {"$set": {"last_update": category, "last_update_at": at, "updated_at": _now()}, "$inc": {"updates": 1}},
+        )
 
     async def count_applied(self) -> dict[str, int]:
         """{'email': n, 'site': n} for applications you made."""

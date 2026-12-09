@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 API_URL = "https://remotive.com/api/remote-jobs"
 MAX_FETCHES_PER_DAY = 4
-MIN_INTERVAL = timedelta(hours=1)  # don't spend a daily fetch on back-to-back /jobs
+MIN_INTERVAL = timedelta(hours=4)  # spreads the 4 daily fetches over the day, whatever the search interval
 LAST_FETCH_KEY = "remotive:last_fetch_at"
 DAILY_COUNTER = "remotive_fetches"
 

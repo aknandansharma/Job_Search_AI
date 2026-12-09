@@ -2,13 +2,14 @@
 
 No scraping and no login: JSearch is an API over Google's job search. The free RapidAPI plan has
 200 requests a month, so the bot asks about ONE of your roles per run, in turn, and counts every
-request against a monthly and a daily budget (JSEARCH_MONTHLY_LIMIT, JSEARCH_DAILY_LIMIT).
+request against a monthly and a daily budget (JSEARCH_MONTHLY_LIMIT, JSEARCH_DAILY_LIMIT). The
+daily share is spread over the waking day, so searches every 30 minutes don't use it all by 9 am.
 """
 
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -26,6 +27,8 @@ API_HOST = "jsearch.p.rapidapi.com"
 MONTH_COUNTER = "jsearch_calls_month"  # state counters: "<name>:<YYYY-MM>" and "<name>:<YYYY-MM-DD>"
 DAY_COUNTER = "jsearch_calls_day"
 ROTATION_KEY = "jsearch_next_role"
+LAST_CALL_KEY = "jsearch_last_call"
+WAKING_DAY = timedelta(hours=16)  # quiet hours are about 8; the daily share is spread over the rest
 MAX_APPLY_LINKS = 4
 
 
@@ -58,6 +61,7 @@ class JSearchSource:
         self._date_posted = date_posted
         self._tz = tz or ZoneInfo("Asia/Kolkata")
         self.max_age_hours = JSEARCH_DATE_WINDOWS.get(date_posted, 72)
+        self._gap = WAKING_DAY / max(1, daily_limit)
 
     async def usage(self, now: datetime | None = None) -> tuple[int, int]:
         """(requests used this month, requests used today)."""
@@ -79,7 +83,14 @@ class JSearchSource:
             raise SourceSkipped(f"this month's free requests are used ({used_month}/{self._monthly_limit}); back on the 1st")
         if used_day >= self._daily_limit:
             raise SourceSkipped(f"today's share of the free plan is used ({used_day}/{self._daily_limit}); more tomorrow")
+        last = await self._state.get(LAST_CALL_KEY)
+        if isinstance(last, datetime):
+            last = last if last.tzinfo else last.replace(tzinfo=UTC)
+            if (wait_until := last + self._gap) > datetime.now(UTC):
+                at = wait_until.astimezone(self._tz).strftime("%H:%M")
+                raise SourceSkipped(f"next search at {at} (the free plan is spread over the day)")
         calls = min(self._queries_per_run, self._monthly_limit - used_month, self._daily_limit - used_day)
+        await self._state.set(LAST_CALL_KEY, datetime.now(UTC))
 
         start = int(await self._state.get(ROTATION_KEY, 0) or 0)
         headers = {"X-RapidAPI-Key": self._api_key, "X-RapidAPI-Host": API_HOST}

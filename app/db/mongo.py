@@ -37,6 +37,8 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
     await jobs.create_index([("fingerprint", ASCENDING)], unique=True, name="fingerprint_unique")
     await jobs.create_index([("status", ASCENDING)], name="status")
     await jobs.create_index([("posted_at", DESCENDING)], name="posted_at_desc")
+    # The job lists and the alert run ask for "these statuses, posted since then".
+    await jobs.create_index([("status", ASCENDING), ("posted_at", DESCENDING)], name="status_posted_at")
     await jobs.create_index(
         [("created_at", ASCENDING)], expireAfterSeconds=JOB_TTL_SECONDS, name="created_at_ttl"
     )

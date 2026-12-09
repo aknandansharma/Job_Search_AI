@@ -9,6 +9,7 @@ from app.models.profile import Profile
 from app.services.ai_client import AIClient, load_prompt
 
 AI_BODY_LIMIT = 4000
+SENT_BY_YOU = "sent by you"
 
 # Guide section 10.6, plus a few common recruiter words.
 KEYWORDS = re.compile(
@@ -51,7 +52,7 @@ def is_portal_blast(mail: IncomingMail) -> bool:
 def skip_reason(mail: IncomingMail, own_address: str) -> str | None:
     """None when the mail should go to the AI; otherwise why it was skipped (for the log)."""
     if mail.from_addr == own_address.strip().lower():
-        return "sent by you"
+        return SENT_BY_YOU
     if mail.is_auto_reply:
         return "auto-reply"
     if is_portal_blast(mail):

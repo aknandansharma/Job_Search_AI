@@ -38,8 +38,10 @@ from app.services.mail_reader import MailReader
 from app.services.mail_sender import MailSender
 from app.services.mail_watcher import LAST_CHECK_KEY, MailWatcher
 from app.sources.adzuna import AdzunaSource
+from app.sources.alert_mails import AlertMailSource
 from app.sources.base import HTTP_TIMEOUT, USER_AGENT, JobSource
 from app.sources.company_boards import CompanyBoardsSource, parse_boards
+from app.sources.hiring_posts import LinkedInPostsSource
 from app.sources.jsearch import JSearchSource
 from app.sources.remoteok import RemoteOKSource
 from app.sources.remotive import RemotiveSource
@@ -52,8 +54,11 @@ HEALTH_SERVER_KEY = "health_server"
 MENU_VERSION_KEY = "menu_version"
 
 
-def build_sources(settings: Settings, http: httpx.AsyncClient, state: StateRepository) -> list[JobSource]:
+def build_sources(settings: Settings, http: httpx.AsyncClient, state: StateRepository,
+                  reader: MailReader | None = None) -> list[JobSource]:
     sources: list[JobSource] = []
+    if reader is not None and settings.job_alert_mails:  # LinkedIn, Naukri, Hirist... alert emails in your Gmail
+        sources.append(AlertMailSource(reader, state))
     boards = parse_boards(settings.company_boards)
     if boards:
         sources.append(CompanyBoardsSource(http, boards, settings.company_boards_max_age_days))
@@ -77,6 +82,17 @@ def build_sources(settings: Settings, http: httpx.AsyncClient, state: StateRepos
                 daily_limit=settings.jsearch_daily_limit,
                 queries_per_run=settings.jsearch_queries_per_run,
                 date_posted=settings.jsearch_date_posted,
+                tz=settings.tz,
+            )
+        )
+    if settings.linkedin_posts_enabled:  # "we're hiring" posts via Tavily; skipped until TAVILY_API_KEY is set
+        sources.append(
+            LinkedInPostsSource(
+                http,
+                settings.tavily_api_key.get_secret_value(),
+                state,
+                monthly_limit=settings.linkedin_posts_monthly_limit,
+                daily_limit=settings.linkedin_posts_daily_limit,
                 tz=settings.tz,
             )
         )
@@ -143,13 +159,14 @@ async def on_startup(application: Application) -> None:
     mails = MailRepository(db)
     files = FileRepository(db)
     ai = AIClient(settings, state)
-    sources = build_sources(settings, http, state)
+    applications = ApplicationRepository(db)
     reader = watcher = sender = None
     if settings.gmail_configured:
         password = settings.gmail_app_password.get_secret_value()
         reader = MailReader(settings.gmail_address, password)
-        watcher = MailWatcher(reader, mails, state, ai, settings.gmail_address)
+        watcher = MailWatcher(reader, mails, state, ai, settings.gmail_address, applications)
         sender = MailSender(settings.gmail_address, password)
+    sources = build_sources(settings, http, state, reader)
     application.bot_data[MONGO_CLIENT_KEY] = client
     application.bot_data[HTTP_CLIENT_KEY] = http
     application.bot_data[SERVICES_KEY] = Services(
@@ -164,7 +181,7 @@ async def on_startup(application: Application) -> None:
         mail_reader=reader,
         mail_watcher=watcher,
         mail_sender=sender,
-        applications=ApplicationRepository(db),
+        applications=applications,
         files=files,
     )
     try:

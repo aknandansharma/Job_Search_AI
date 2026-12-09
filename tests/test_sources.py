@@ -12,7 +12,7 @@ from app.db.repositories import StateRepository
 from app.sources import base
 from app.sources.adzuna import AdzunaSource
 from app.sources.base import SourceSkipped, describe_error, remote_region_ok, split_locations
-from app.sources.jsearch import JSearchSource
+from app.sources.jsearch import LAST_CALL_KEY, JSearchSource
 from app.sources.remoteok import RemoteOKSource
 from app.sources.remotive import RemotiveSource
 from tests.fakes import FakeDB
@@ -166,9 +166,9 @@ async def test_remotive_parses_and_respects_its_limits():
         assert job.url.startswith("https://remotive.com/")  # attribution link back
 
         with pytest.raises(SourceSkipped, match="min ago"):
-            await source.search(["Dev"], [])  # within an hour of the last fetch
+            await source.search(["Dev"], [])  # within 4 hours of the last fetch
 
-        await state.set("remotive:last_fetch_at", NOW - timedelta(hours=2))
+        await state.set("remotive:last_fetch_at", NOW - timedelta(hours=5))
         for _ in range(3):
             await state.increment_daily("remotive_fetches", NOW.date().isoformat())
         with pytest.raises(SourceSkipped, match="4 times today"):
@@ -276,6 +276,7 @@ async def test_jsearch_rotates_roles_and_stays_inside_the_free_plan():
     async with client_for(handler) as client:
         source = jsearch(client, db=db, monthly_limit=100, daily_limit=4)
         for _ in range(4):
+            await StateRepository(db).set(LAST_CALL_KEY, NOW - timedelta(hours=5))  # the spacing has passed
             await source.search(roles, [])
         with pytest.raises(SourceSkipped, match="today's share"):
             await source.search(roles, [])
@@ -286,6 +287,25 @@ async def test_jsearch_rotates_roles_and_stays_inside_the_free_plan():
         with pytest.raises(SourceSkipped, match="this month"):
             await jsearch(client, db=db, monthly_limit=4, daily_limit=10).search(roles, [])
     assert len(queries) == 4  # no request once a budget is used up
+
+
+async def test_jsearch_spreads_its_daily_share_over_the_day():
+    calls = 0
+
+    def handler(request):
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json={"data": []})
+
+    db = FakeDB()
+    async with client_for(handler) as client:
+        source = jsearch(client, db=db, daily_limit=4)  # 16 waking hours / 4 = one search every 4 hours
+        await source.search(["Dev"], [])
+        with pytest.raises(SourceSkipped, match="next search at"):
+            await source.search(["Dev"], [])
+        await StateRepository(db).set(LAST_CALL_KEY, NOW - timedelta(hours=4, minutes=1))
+        await source.search(["Dev"], [])
+    assert calls == 2
 
 
 async def test_jsearch_rapidapi_limit_is_a_skip_not_a_failure():

@@ -13,6 +13,9 @@ from pydantic import BaseModel, ConfigDict, computed_field, field_validator, mod
 from app.services.recruiter_email import find_apply_email, is_usable_recipient
 
 DESCRIPTION_LIMIT = 4000  # guide says ~2,000; requirements often come later in the text
+CARD_SOURCE = "alerts"  # jobs read from job-alert emails: a card, not a full post
+POST_SOURCE = "linkedin_posts"  # "we're hiring" posts on LinkedIn, found by web search
+PASTED_SOURCE = "pasted"  # a hiring post you pasted into the chat
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")
 
 
@@ -99,6 +102,11 @@ class Job(BaseModel):
     @classmethod
     def _trim_description(cls, value: str) -> str:
         return value[:DESCRIPTION_LIMIT]
+
+    @property
+    def is_card(self) -> bool:
+        """Only a title, company, place and experience are known (a job-alert email card)."""
+        return self.source == CARD_SOURCE
 
     @computed_field  # type: ignore[prop-decorator]
     @property

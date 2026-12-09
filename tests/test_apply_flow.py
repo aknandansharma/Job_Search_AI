@@ -208,7 +208,7 @@ def test_job_card_without_email_has_a_site_apply_button():
 def test_menu_has_the_main_buttons():
     labels = [b.text for row in main_menu().keyboard for b in row]
     assert labels == list(MENU_LABELS)
-    assert "📋 Job list" in labels and "📌 Applied jobs" in labels
+    assert "📋 Job list" in labels and "📌 Applied jobs" in labels and "🆕 Newest jobs" in labels
 
 
 # ------------------------------------------------------------------ the job list
@@ -245,6 +245,37 @@ async def test_job_list_shows_best_recent_matches_and_opens_a_job(telegram):
 
 def test_empty_job_list_explains_what_to_do():
     assert "Find new jobs" in format_job_list([], NOW, 7)
+
+
+async def test_newest_jobs_lists_every_tech_job_newest_first_with_pages(telegram):
+    from datetime import timedelta
+
+    from app.bot.formatters import LIST_PAGE_SIZE
+
+    services = make_services()
+    await services.profiles.set_roles(OWNER_CHAT_ID, ["Full Stack Developer"])
+    jobs = [make_job(source_id=str(i), company=f"Co{i}", title="Java Developer", description="Java",
+                     posted_at=NOW - timedelta(hours=i)) for i in range(LIST_PAGE_SIZE + 2)]
+    sales = make_job(source_id="s", company="Sales Co", title="Sales Manager", posted_at=NOW)
+    await services.jobs.insert_new([*jobs, sales])
+    context, _ = handler_context(services)
+
+    await handlers_jobs.newest_command(text_message("🆕 Newest jobs"), context)
+    sent = context.bot.send_message.await_args.kwargs
+    assert f"Newest tech jobs in India</b> ({LIST_PAGE_SIZE + 2} from the last 3 days" in sent["text"]
+    assert "Sales Co" not in sent["text"]  # not a tech job
+    assert sent["text"].index("Co0") < sent["text"].index("Co1")  # newest first, whatever the score
+    rows = sent["reply_markup"].inline_keyboard
+    assert rows[-2][0].callback_data == "jl:n:1" and rows[-1][0].callback_data == "jl:b:0"
+
+    await handlers_jobs.list_page_button(button("jl:n:1"), context)
+    page2 = telegram.edit_text.await_args
+    assert f"{LIST_PAGE_SIZE + 1}. " in page2.args[0] and "Co11" in page2.args[0]
+    assert page2.kwargs["reply_markup"].inline_keyboard[0][0].text == str(LIST_PAGE_SIZE + 1)
+    assert page2.kwargs["reply_markup"].inline_keyboard[-2][0].callback_data == "jl:n:0"  # ◀ Back
+
+    await handlers_jobs.list_page_button(button("jl:b:0"), context)  # switch to best matches
+    assert "matches from the last 7 days" in telegram.edit_text.await_args.args[0]
 
 
 # ------------------------------------------------------------------ applied jobs

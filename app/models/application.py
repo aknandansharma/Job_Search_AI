@@ -53,6 +53,10 @@ class Application(BaseModel):
     created_at: datetime | None = None
     updated_at: datetime | None = None
     applied_at: datetime | None = None
+    # The latest email about this application (a reply, "viewed", an interview invite...)
+    last_update: str = ""  # its category: interview, rejection, offer, other...
+    last_update_at: datetime | None = None
+    updates: int = 0
 
     @property
     def applied(self) -> bool:

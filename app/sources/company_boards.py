@@ -1,4 +1,4 @@
-"""Company career boards: public Greenhouse, Lever and Ashby job feeds (guide section 16, version 1.3).
+"""Company career boards: public Greenhouse, Lever, Ashby and SmartRecruiters job feeds (guide section 16).
 
 Free, no key, posted straight by the company, with exact posting dates. Only jobs in India
 (or remote and open to India) are kept. Boards are listed in COMPANY_BOARDS in .env.
@@ -17,7 +17,7 @@ from typing import Any
 import httpx
 
 from app.models.job import Job
-from app.sources.base import get_json, html_to_text, in_or_open_to_india, parse_datetime
+from app.sources.base import get_json, html_to_text, in_or_open_to_india, is_tech_title, parse_datetime
 
 logger = logging.getLogger(__name__)
 
@@ -25,15 +25,21 @@ ATS_URLS = {
     "lever": "https://api.lever.co/v0/postings/{token}?mode=json",
     "greenhouse": "https://boards-api.greenhouse.io/v1/boards/{token}/jobs",
     "ashby": "https://api.ashbyhq.com/posting-api/job-board/{token}",
+    # India only, newest first; 100 covers about ten days at the busiest company (Bosch).
+    "smartrecruiters": "https://api.smartrecruiters.com/v1/companies/{token}/postings?country=in&limit=100",
 }
 GREENHOUSE_JOB_URL = "https://boards-api.greenhouse.io/v1/boards/{token}/jobs/{job_id}"
-MAX_GREENHOUSE_DETAILS = 25  # per board per run; Greenhouse lists have no description, so we fetch it per job
+SMARTRECRUITERS_JOB_URL = "https://api.smartrecruiters.com/v1/companies/{token}/postings/{job_id}"
+SMARTRECRUITERS_PAGE = "https://jobs.smartrecruiters.com/{company}/{job_id}"
+# Per board per run. Greenhouse and SmartRecruiters lists have no description, so it is fetched per
+# job: only for tech roles in India, and each one only once per process.
+MAX_DETAILS = 25
 _TOKEN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 
 @dataclass(frozen=True)
 class Board:
-    ats: str  # lever | greenhouse | ashby
+    ats: str  # lever | greenhouse | ashby | smartrecruiters
     token: str  # the company's board name, e.g. "paytm"
     name: str  # shown to you, e.g. "Paytm"
 
@@ -68,7 +74,7 @@ class CompanyBoardsSource:
         self._boards = boards
         self.max_age_hours = max_age_days * 24
         self._limit = asyncio.Semaphore(5)
-        self._greenhouse_text: dict[str, str] = {}  # job id -> description, kept for the process lifetime
+        self._details: dict[str, str] = {}  # "ats:job id" -> description, kept for the process lifetime
 
     async def search(self, roles: list[str], locations: list[str]) -> list[Job]:
         cutoff = datetime.now(UTC) - timedelta(hours=self.max_age_hours)
@@ -93,6 +99,8 @@ class CompanyBoardsSource:
             jobs = [self._lever_job(board, item) for item in data if isinstance(item, dict)]
         elif board.ats == "ashby":
             jobs = [self._ashby_job(board, item) for item in data.get("jobs", []) if item.get("isListed", True)]
+        elif board.ats == "smartrecruiters":
+            jobs = await self._smartrecruiters_jobs(board, data.get("content") or [], cutoff)
         else:
             jobs = await self._greenhouse_jobs(board, data.get("jobs", []), cutoff)
         return [j for j in jobs if j and j.posted_at >= cutoff and in_or_open_to_india(j.location, j.is_remote)]
@@ -150,9 +158,10 @@ class CompanyBoardsSource:
             posted_at = parse_datetime(item.get("first_published") or item.get("updated_at"))
             location = (item.get("location") or {}).get("name", "") or ""
             is_remote = "remote" in location.lower()
-            if posted_at and posted_at >= cutoff and in_or_open_to_india(location, is_remote):
+            if (posted_at and posted_at >= cutoff and in_or_open_to_india(location, is_remote)
+                    and is_tech_title(item.get("title") or "")):
                 wanted.append((item, posted_at, location, is_remote))
-        wanted = wanted[:MAX_GREENHOUSE_DETAILS]
+        wanted = wanted[:MAX_DETAILS]
         texts = await asyncio.gather(*(self._greenhouse_text_for(board, item) for item, *_ in wanted), return_exceptions=True)
 
         jobs: list[Job | None] = []
@@ -176,11 +185,63 @@ class CompanyBoardsSource:
 
     async def _greenhouse_text_for(self, board: Board, item: dict[str, Any]) -> str:
         job_id = str(item.get("id"))
-        if job_id not in self._greenhouse_text:
+        key = f"greenhouse:{job_id}"
+        if key not in self._details:
             async with self._limit:
                 detail = await get_json(
                     self._client, GREENHOUSE_JOB_URL.format(token=board.token, job_id=job_id), attempts=2
                 )
             # Greenhouse returns the description as HTML-escaped HTML.
-            self._greenhouse_text[job_id] = html_to_text(html.unescape(detail.get("content") or ""))
-        return self._greenhouse_text[job_id]
+            self._details[key] = html_to_text(html.unescape(detail.get("content") or ""))
+        return self._details[key]
+
+    # ------------------------------------------------------------------ SmartRecruiters
+
+    async def _smartrecruiters_jobs(self, board: Board, items: list[dict[str, Any]], cutoff: datetime) -> list[Job | None]:
+        wanted = []
+        for item in items:
+            posted_at = parse_datetime(item.get("releasedDate"))
+            place = item.get("location") or {}
+            is_remote = bool(place.get("remote"))
+            parts = [place.get("city") or "", place.get("region") or ""]
+            location = ", ".join(p for p in parts if p) + (", India" if (place.get("country") or "").lower() == "in" else "")
+            location = location.lstrip(", ") or "India"
+            if (item.get("id") and item.get("name") and posted_at and posted_at >= cutoff
+                    and in_or_open_to_india(location, is_remote) and is_tech_title(item["name"])):
+                wanted.append((item, posted_at, location, is_remote))
+        wanted = wanted[:MAX_DETAILS]
+        texts = await asyncio.gather(*(self._smartrecruiters_text_for(board, item) for item, *_ in wanted),
+                                     return_exceptions=True)
+        jobs: list[Job | None] = []
+        for (item, posted_at, location, is_remote), text in zip(wanted, texts, strict=True):
+            company = item.get("company") or {}
+            jobs.append(
+                Job(
+                    source=self.name,
+                    source_id=f"smartrecruiters-{board.token}-{item['id']}",
+                    title=item["name"].strip(),
+                    company=board.name,
+                    location=location,
+                    is_remote=is_remote,
+                    description="" if isinstance(text, BaseException) else text,
+                    url=SMARTRECRUITERS_PAGE.format(company=company.get("identifier") or board.token, job_id=item["id"]),
+                    posted_at=posted_at,
+                )
+            )
+        return jobs
+
+    async def _smartrecruiters_text_for(self, board: Board, item: dict[str, Any]) -> str:
+        job_id = str(item.get("id"))
+        key = f"smartrecruiters:{job_id}"
+        if key not in self._details:
+            async with self._limit:
+                detail = await get_json(
+                    self._client, SMARTRECRUITERS_JOB_URL.format(token=board.token, job_id=job_id), attempts=2
+                )
+            sections = ((detail.get("jobAd") or {}).get("sections") or {})
+            # Requirements first: they name the skills, and the stored description is capped.
+            order = ("qualifications", "jobDescription", "additionalInformation", "companyDescription")
+            self._details[key] = " ".join(
+                html_to_text((sections.get(name) or {}).get("text")) for name in order if sections.get(name)
+            )
+        return self._details[key]

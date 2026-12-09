@@ -28,6 +28,9 @@ FETCH_BYTES = 262_144  # the first 256 KB holds the text; big attachments are no
 BODY_LIMIT = 6000
 MAX_PER_CHECK = 25
 FIRST_RUN_HOURS = 24
+ALERT_FETCH_BYTES = 1_048_576  # job-alert emails are big HTML; 1 MB holds every card
+MAX_ALERT_MAILS = 20  # per check
+ALERT_FIRST_RUN_DAYS = 3
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _QUOTE_START = re.compile(r"^(On .{4,300}wrote:|-{2,}\s*Original Message\s*-{2,}|_{10,})\s*$", re.IGNORECASE)
 _AUTO_REPLY_SUBJECT = re.compile(r"^(automatic reply|auto:|auto-reply|out of (the )?office)", re.IGNORECASE)
@@ -42,6 +45,23 @@ class FetchResult:
     mails: list[IncomingMail]
     uidvalidity: int
     last_uid: int  # highest UID looked at; the next check starts after it
+
+
+@dataclass
+class AlertMail:
+    """A job-alert email (LinkedIn, Naukri...). In memory only: the jobs are kept, never the mail."""
+
+    uid: int
+    sender: str
+    received_at: datetime
+    html: str
+
+
+@dataclass
+class AlertFetchResult:
+    mails: list[AlertMail]
+    uidvalidity: int
+    last_uid: int
 
 
 # ------------------------------------------------------------------ parsing (pure functions)
@@ -89,6 +109,29 @@ def extract_body(msg: Message) -> str:
     return strip_quoted(str(content))[:BODY_LIMIT]
 
 
+def parse_alert_message(raw: bytes, uid: int) -> AlertMail | None:
+    msg = email.message_from_bytes(raw, policy=policy.default)
+    try:
+        part = msg.get_body(preferencelist=("html",))  # type: ignore[attr-defined]
+        html = part.get_content() if part is not None else ""
+    except Exception:
+        html = ""
+    if not html:
+        return None
+    try:
+        received = parsedate_to_datetime(_header(msg, "Date"))
+        received = received if received.tzinfo else received.replace(tzinfo=UTC)
+    except (TypeError, ValueError):
+        received = datetime.now(UTC)
+    return AlertMail(uid=uid, sender=parseaddr(_header(msg, "From"))[1].strip().lower(),
+                     received_at=received.astimezone(UTC), html=str(html))
+
+
+def gmail_from_query(domains: list[str] | tuple[str, ...]) -> str:
+    """Gmail search for mail from any of these domains: from:(linkedin.com OR naukri.com)."""
+    return f"from:({' OR '.join(domains)})"
+
+
 def parse_message(raw: bytes, uid: int, uidvalidity: int) -> IncomingMail:
     msg = email.message_from_bytes(raw, policy=policy.default)
     message_id = _header(msg, "Message-ID") or f"<imap-{uidvalidity}-{uid}@job-search-ai.local>"
@@ -134,6 +177,11 @@ class MailReader:
     async def fetch_new(self, last_uid: int | None, uidvalidity: int | None) -> FetchResult:
         return await asyncio.to_thread(self._fetch_new, last_uid, uidvalidity)
 
+    async def fetch_alert_mails(self, last_uid: int | None, uidvalidity: int | None,
+                                domains: list[str] | tuple[str, ...]) -> AlertFetchResult:
+        """New job-alert emails from these sender domains, oldest first (Gmail search, read-only)."""
+        return await asyncio.to_thread(self._fetch_alert_mails, last_uid, uidvalidity, domains)
+
     async def fetch_one(self, uid: int, uidvalidity: int, message_id: str) -> IncomingMail | None:
         """Read one mail again (for a reply draft), so the body never has to be stored."""
         return await asyncio.to_thread(self._fetch_one, uid, uidvalidity, message_id)
@@ -171,6 +219,36 @@ class MailReader:
             # "n:*" always returns the newest mail, even when it is older than n, so filter again.
             uids = [u for u in _search(conn, "UID", f"{last_uid + 1}:*") if u > last_uid][:MAX_PER_CHECK]
             return FetchResult(self._fetch_many(conn, uids, uidvalidity), uidvalidity, uids[-1] if uids else last_uid)
+        finally:
+            _logout(conn)
+
+    def _fetch_alert_mails(self, last_uid: int | None, known_validity: int | None,
+                           domains: list[str] | tuple[str, ...]) -> AlertFetchResult:
+        conn, uidvalidity, uidnext = self._open()
+        try:
+            query = gmail_from_query(domains)
+            if last_uid is None or known_validity != uidvalidity:
+                uids = _search(conn, "X-GM-RAW", f"{query} newer_than:{ALERT_FIRST_RUN_DAYS}d")[-MAX_ALERT_MAILS:]
+                done_up_to = max([uidnext - 1, *uids])
+            else:
+                found = [u for u in _search(conn, "UID", f"{last_uid + 1}:*", "X-GM-RAW", query) if u > last_uid]
+                uids = found[:MAX_ALERT_MAILS]
+                # Everything up to UIDNEXT has been searched; only a cut-off list must resume mid-way.
+                done_up_to = uids[-1] if len(found) > MAX_ALERT_MAILS else max([last_uid, uidnext - 1, *uids])
+            mails: list[AlertMail] = []
+            for uid in uids:
+                try:
+                    _, data = conn.uid("FETCH", str(uid), f"(BODY.PEEK[]<0.{ALERT_FETCH_BYTES}>)")
+                    raw = next((part[1] for part in data or [] if isinstance(part, tuple) and len(part) > 1), None)
+                    mail = parse_alert_message(raw, uid) if raw else None
+                except imaplib.IMAP4.abort:
+                    raise
+                except Exception:  # one unreadable mail must not block the rest
+                    logger.warning("Could not read job-alert mail UID %s", uid, exc_info=True)
+                    continue
+                if mail:
+                    mails.append(mail)
+            return AlertFetchResult(mails, uidvalidity, done_up_to)
         finally:
             _logout(conn)
 

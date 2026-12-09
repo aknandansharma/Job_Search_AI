@@ -12,7 +12,7 @@ from app.db.repositories import JobRepository, StateRepository
 from app.models.job import Job, JobStatus
 from app.models.profile import Profile
 from app.services.matcher import score_job
-from app.sources.base import JobSource, SourceSkipped, describe_error, remote_region_ok
+from app.sources.base import JobSource, SourceSkipped, describe_error, is_tech_title, remote_region_ok
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +20,10 @@ MAX_JOBS_PER_RUN = 10
 DEFAULT_MAX_AGE_HOURS = 24
 LAST_RUN_KEY = "last_job_run"
 LIST_DAYS = 7  # the job list shows matches posted in the last week
-LIST_LIMIT = 10
+LIST_LIMIT = 30
+NEWEST_DAYS = 3  # "newest jobs": every tech job in India from the last 3 days
+NEWEST_LIMIT = 100
+LISTABLE = [JobStatus.NEW, JobStatus.SENT, JobStatus.SAVED]  # not applied, not dismissed
 
 
 @dataclass
@@ -132,11 +135,18 @@ class JobSearchService:
         """Your best matches from the last `days` days, shown before or not, that you haven't
         applied to or dismissed. This is the job list: it is never empty while matches exist."""
         since = datetime.now(UTC) - timedelta(days=days)
-        statuses = [JobStatus.NEW, JobStatus.SENT, JobStatus.SAVED]
-        jobs = [apply_score(j, profile) for j in await self._jobs.find_recent(since, statuses)]
+        jobs = [apply_score(j, profile) for j in await self._jobs.find_recent(since, LISTABLE)]
         matching = [j for j in jobs if j.score >= self._min_score]
         matching.sort(key=lambda j: (j.score, j.posted_at), reverse=True)
         return matching[:limit]
+
+    async def newest(self, profile: Profile, days: int = NEWEST_DAYS, limit: int = NEWEST_LIMIT) -> list[Job]:
+        """Every tech job in India from the last `days` days, newest first, whatever its score."""
+        since = datetime.now(UTC) - timedelta(days=days)
+        jobs = await self._jobs.find_recent(since, LISTABLE)
+        tech = [apply_score(j, profile) for j in jobs if is_tech_title(j.title)]
+        tech.sort(key=lambda j: j.posted_at, reverse=True)
+        return tech[:limit]
 
     async def get_job(self, fingerprint: str, profile: Profile | None = None) -> Job | None:
         job = await self._jobs.get_by_fingerprint(fingerprint)

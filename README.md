@@ -1,6 +1,6 @@
 # Job Search AI
 
-A Telegram bot that reads your resume with AI, finds matching jobs and sends them to you every few hours, and watches your Gmail inbox for recruiter mail. It drafts replies for you, but a mail is sent only when you tap Send.
+A Telegram bot that reads your resume with AI, finds matching jobs (company career pages, and LinkedIn / Naukri / Hirist job-alert emails) and sends them to you within 30 minutes, and watches your Gmail inbox for recruiter mail. It drafts replies for you, but a mail is sent only when you tap Send.
 
 The full requirements and design are in [Doc/Job_Search_AI_Project_Guide.md](Doc/Job_Search_AI_Project_Guide.md).
 
@@ -15,6 +15,8 @@ The full requirements and design are in [Doc/Job_Search_AI_Project_Guide.md](Doc
 | 5 | AI reply drafts with Send / Edit / Cancel, `/stats` | ✅ Built (needs a Gmail app password to run) |
 | 6 | Health check, JSON logs, AI usage warning, Docker, deployment | ✅ Built |
 | 7 | LinkedIn / Naukri / Indeed jobs (JSearch), **Apply** buttons, apply by email with your resume, 📋 Job list, 📌 Applied jobs, menu buttons | ✅ Built (LinkedIn & Naukri need a free RapidAPI key) |
+| 8 | Jobs from LinkedIn / Naukri / Hirist / Instahyre job-alert emails, searches every 30 minutes, SmartRecruiters boards (49 companies), 🆕 Newest jobs, live application updates | ✅ Built (needs job alerts turned on at each site) |
+| 9 | LinkedIn "we're hiring" posts (Tavily web search), paste any hiring post to apply by email | ✅ Built (needs a free Tavily key) |
 
 ## What you need
 
@@ -52,10 +54,10 @@ Job search works without any keys:
 
 | Variable | What it does |
 |---|---|
-| `COMPANY_BOARDS` | Company career boards to check (Lever, Greenhouse, Ashby). Unset = a starter list of 40 companies with jobs in India (MongoDB, Okta, Databricks, Elastic, Twilio, Datadog, Groww...). Add the companies you want to work for. |
+| `COMPANY_BOARDS` | Company career boards to check (Lever, Greenhouse, Ashby, SmartRecruiters). Unset = a starter list of 49 companies with tech jobs in India (Bosch, Freshworks, Swiggy, Zscaler, Experian, MongoDB, Okta, Databricks, Sarvam AI...). Add the companies you want to work for. |
 | `COMPANY_BOARDS_MAX_AGE_DAYS` | How old a company-board job may be when first seen. Default 7 |
 | `MIN_SCORE` | Jobs scoring below this (0–100) are hidden. Default 40 |
-| `JOB_SEARCH_INTERVAL_HOURS` | How often job alerts search. Default 6. Use `0.0167` (1 minute) only for testing |
+| `JOB_SEARCH_INTERVAL_HOURS` | How often job alerts search. Default 0.5 (30 minutes). Sources with tight limits (Remotive, JSearch) pace themselves whatever this is. Use `0.0167` (1 minute) only for testing |
 | `QUIET_HOURS_START`, `QUIET_HOURS_END` | No job alerts between these hours (default 23 and 7, in `TIMEZONE`). Set both to the same hour to turn quiet hours off |
 | `ADZUNA_APP_ID`, `ADZUNA_APP_KEY` | Optional. Adzuna's API now needs a card and a paid plan (as of December 2026), so it is skipped while these are empty |
 
@@ -87,6 +89,39 @@ Remotive and Remote OK need no keys.
 
 Without these, everything else works and `/mail` explains how to set it up. The app password lives only in `.env`: it is never stored in the database or written to the logs. If it leaks, revoke it on the same Google page.
 
+### LinkedIn "we're hiring" posts (Tavily)
+
+Many LinkedIn posts are public, and search engines index them. The bot asks [Tavily](https://tavily.com), a web search API, for recent hiring posts for one of your roles at a time ("site:linkedin.com/posts hiring Full Stack Developer India"). No LinkedIn login, no scraping. Free plan: 1,000 searches a month, no card.
+
+1. Sign up at [tavily.com](https://tavily.com) and copy the API key (`tvly-...`).
+2. Put it in `.env` as `TAVILY_API_KEY=...`, then restart or redeploy.
+
+| Variable | What it does |
+|---|---|
+| `TAVILY_API_KEY` | Your Tavily key. Empty = LinkedIn posts are skipped |
+| `LINKEDIN_POSTS_MONTHLY_LIMIT`, `LINKEDIN_POSTS_DAILY_LIMIT` | The bot stops at these counts (default 900 a month, 28 a day), inside the free 1,000. The daily share is spread over the waking day (28 a day = one every 34 minutes) |
+| `LINKEDIN_POSTS_ENABLED` | `false` turns it off |
+
+A post is free text, so the role, company and place are read with patterns ("Siemens is hiring a Full Stack Developer", "Role: SDE-2", "Location: Pune"); posts without a tech role, from job seekers (#OpenToWork) or not about India are dropped. A post's time comes from its LinkedIn id, which holds the moment it was published. Search engines index posts a few days late, so posts up to 7 days old are kept, and each card shows its exact age. When the post has the recruiter's email, the card has **📧 Apply by email**.
+
+**Paste a post.** Copy any hiring post (LinkedIn, WhatsApp, Telegram...) and paste it into the chat. The bot reads the role, place and recruiter email from it and sends a job card with 📧 Apply by email. Text you type while editing a draft is never taken for a post.
+
+### LinkedIn, Naukri, Hirist and Instahyre jobs without a key (job-alert emails)
+
+These sites don't allow bots to read their pages, but they email you new jobs. With Gmail connected, the bot reads those emails (read-only; nothing is marked read or deleted) and turns every job card into a Telegram job with its Apply link. Set it up once on each site, **using the Gmail address in `GMAIL_ADDRESS`**:
+
+- **LinkedIn**: Jobs → search for a role (e.g. "Node.js Developer", location India) → turn on **Set alert**. Repeat for each role. In Settings → Notifications → Job alerts, choose email.
+- **Naukri**: Jobs → **Create job alert** with your keywords, experience and cities.
+- **Hirist, Instahyre, iimjobs, foundit, Cutshort, Wellfound**: turn on job-alert emails in each site's settings.
+
+If those alerts go to another email address, forward them to this Gmail with a Gmail filter (the original sender is kept).
+
+| Variable | What it does |
+|---|---|
+| `JOB_ALERT_MAILS` | `true` (default) reads job-alert emails during every search. `false` turns it off |
+
+Only senders from these sites are read (LinkedIn's job-alert addresses, naukri.com, hirist.com, instahyre.com...). The jobs are stored; the emails are not.
+
 ## Run
 
 ```bash
@@ -104,7 +139,7 @@ Then, in Telegram:
    - `/setlocation Kolkata, Bengaluru, Remote`
 
 4. Send `/jobs` to search all sources now. Each match arrives as its own message with **Open job**, **⭐ Save**, **👎 Not relevant** and **✅ Applied** buttons. `/saved` lists the jobs you saved.
-5. Job alerts then arrive on their own every 6 hours. `/alerts` shows when the next check is; `/alerts off` stops them.
+5. Job alerts then arrive on their own every 30 minutes. `/alerts` shows when the next check is; `/alerts off` stops them.
 6. With Gmail set up, recruiter mails arrive as alerts with **✍️ Draft reply** and **🙈 Ignore**. `/mail off` stops them.
 7. `/stats` shows jobs found, saved and applied, mails received and replied, and today's AI calls.
 
@@ -122,14 +157,16 @@ The bot uses long polling, so it needs no public URL. Stop it with Ctrl+C. Only 
 ## How job search behaves (Phase 2)
 
 - **Sources run in parallel.** If one fails (wrong key, timeout), the others still return jobs, and the summary message says which one failed.
-- **Company career boards** (guide section 16, version 1.3): public Greenhouse, Lever and Ashby feeds. Free, no key, posted by the company itself. Only jobs in India, or remote and open to India, are kept. Find a company's board name in its careers links (`jobs.lever.co/<board>`, `boards.greenhouse.io/<board>`, `jobs.ashbyhq.com/<board>`) and add it to `COMPANY_BOARDS`.
+- **Company career boards** (guide section 16, version 1.3): public Greenhouse, Lever, Ashby and SmartRecruiters feeds. Free, no key, posted by the company itself. Only jobs in India, or remote and open to India, are kept. Find a company's board name in its careers links (`jobs.lever.co/<board>`, `boards.greenhouse.io/<board>`, `jobs.ashbyhq.com/<board>`, `jobs.smartrecruiters.com/<Company>`) and add it to `COMPANY_BOARDS`.
+- **Job-alert emails**: LinkedIn, Naukri, Hirist, Instahyre, iimjobs, foundit, Cutshort, Wellfound, Indeed and Glassdoor alert emails in your Gmail. Each site's job links are recognised by their address (tracking redirects are unwrapped), and the card around the link gives the title, company, place, experience and salary. A job's time is the email's time. LinkedIn, Indeed, Glassdoor and Wellfound jobs outside India are dropped.
 - **Freshness.** Adzuna: posted in the last 24 hours. JSearch: the last 3 days (each role is asked about every day or two). Company boards: last 7 days (few companies post daily, and you still only see each job once). Remotive and Remote OK: last 48 hours, because their free feeds are deliberately delayed by about a day (Remotive's terms say "Jobs displayed are delayed by 24 hours"). With a strict 24-hour window they would never return anything.
 - **Remote jobs must be open to India.** Remote jobs limited to other regions ("US Only", "Europe", and so on) are dropped. Worldwide, Asia, APAC and India are kept.
-- **Match score 0–100, no AI** (section 10.4): 60 points for your skills found in the job, 25 for the title matching one of your roles, 15 if the job's experience range fits yours (or isn't stated). Spelling variants count: "Node.js", "NodeJS" and "node.js" all match. Jobs below `MIN_SCORE` are hidden.
+- **Match score 0–100, no AI** (section 10.4): 60 points for your skills found in the job, 25 for the title matching one of your roles, 15 if the job's experience range fits yours (or isn't stated). Spelling variants count: "Node.js", "NodeJS" and "node.js" all match, and a stack counts as its parts ("MERN" = MongoDB, Express, React, Node.js). Jobs below `MIN_SCORE` are hidden.
+- **Job-alert cards are scored on what they show**, since there's no description: 60 for the title (your role, or one of your skills in it; a partial title match is squared, so "Java Developer" doesn't pass for "Node.js Developer"; non-tech titles get 0), 25 for skills named on the card or in its link, 15 for experience.
 - **Never shown twice.** Jobs are stored with an id per source plus a fingerprint (title + company + city), so the same job from two sources, or from two runs, is shown once.
 - **At most 10 per run**, best score first. Any extras wait for the next `/jobs`.
 - **Profile edits apply straight away.** Unsent jobs are re-scored against your current profile on every run.
-- **Rate rules respected.** Company boards: one request per board, plus one per fresh Greenhouse job in India (cached). Adzuna: at most 6 calls per run (role × city). Remotive: at most 4 checks a day and 1 an hour. Remote OK: results cached for an hour. Remotive and Remote OK jobs link back to their pages and name them as the source, as both require.
+- **Rate rules respected.** Company boards: one request per board, plus one per fresh tech job in India on Greenhouse and SmartRecruiters (cached). Adzuna: at most 6 calls per run (role × city). Remotive: at most 4 checks a day, 4 hours apart. Remote OK: results cached for an hour. JSearch: its daily share is spread over the waking day (6 a day = one every 2 h 40 min). Remotive and Remote OK jobs link back to their pages and name them as the source, as both require.
 
 ## Applying (Phase 7)
 
@@ -146,15 +183,18 @@ The buttons under the message box:
 | Button | Command | What you get |
 |---|---|---|
 | 🔎 Find new jobs | `/jobs` | Searches now and sends new matches. If nothing is new, the job list follows |
-| 📋 Job list | `/list` | Your 10 best matches from the last 7 days that you haven't applied to or dismissed. Tap a number to open a job with its Apply buttons |
-| 📌 Applied jobs | `/applied` | Everything you applied to: by email (to whom) or on the site, with dates |
+| 🆕 Newest jobs | `/newest` | Every tech job in India from the last 3 days, newest first, whatever its score (sales, HR and teaching roles are left out). 10 per page, with ◀ Back / More ▶ |
+| 📋 Job list | `/list` | Your best matches from the last 7 days that you haven't applied to or dismissed, 10 per page. Tap a number to open a job with its Apply buttons |
+| 📌 Applied jobs | `/applied` | Everything you applied to: by email (to whom) or on the site, with dates, and the latest news on each |
 | ⭐ Saved jobs | `/saved` | Jobs you saved |
+
+**Live application updates.** When a new email is about one of your applications, its alert starts with "📌 About your application: <job> at <company>", and 📌 Applied jobs shows the latest update. Such mail is always alerted, even a portal notification ("Your application was viewed by Acme") or while the AI has no credits. An email is linked when it replies to the application email the bot sent, comes from the address or company domain you applied to, or names the company in the sender's name or in a subject about your application.
 
 Your resume PDF is stored in MongoDB when you send it (even if the AI can't read it at that moment), so the server always has it to attach. A resume kept only in `data/resume.pdf` by an older version is moved into MongoDB when the bot starts.
 
 ## How job alerts behave (Phase 3)
 
-- **Every `JOB_SEARCH_INTERVAL_HOURS`** (default 6), starting one minute after the bot starts. The search is the same as `/jobs`, and the two never run at the same time.
+- **Every `JOB_SEARCH_INTERVAL_HOURS`** (default 30 minutes), starting one minute after the bot starts. The search is the same as `/jobs`, and the two never run at the same time.
 - **Only new jobs** (FR-13). A job already sent by an alert or by `/jobs` is never sent again. When nothing new matches, you get no message at all.
 - **Quiet hours.** Between 23:00 and 07:00 nothing is sent; a check that falls in that window moves to 07:00.
 - **`/alerts on|off`** is saved in your profile, so it survives restarts. Turning alerts on runs a check straight away.

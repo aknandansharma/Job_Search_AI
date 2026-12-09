@@ -10,10 +10,11 @@ from zoneinfo import ZoneInfo
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
 
 from app.models.application import Application, ApplyMethod
-from app.models.job import Job, JobStatus
+from app.models.job import PASTED_SOURCE, POST_SOURCE, Job, JobStatus
 from app.models.mail import MailCategory, MailStatus, StoredMail
 from app.models.profile import Profile
 from app.services.mail_sender import reply_subject
+from app.sources.hiring_posts import excerpt, poster_name
 
 if TYPE_CHECKING:
     from app.services.job_search import SearchOutcome
@@ -21,17 +22,18 @@ if TYPE_CHECKING:
 # The menu under the message box (a reply keyboard). Tapping a button sends its text.
 MENU_FIND = "🔎 Find new jobs"
 MENU_LIST = "📋 Job list"
+MENU_NEWEST = "🆕 Newest jobs"
 MENU_APPLIED = "📌 Applied jobs"
 MENU_SAVED = "⭐ Saved jobs"
 MENU_PROFILE = "👤 Profile"
 MENU_HELP = "❓ Help"
-MENU_LABELS = (MENU_FIND, MENU_LIST, MENU_APPLIED, MENU_SAVED, MENU_PROFILE, MENU_HELP)
-MENU_VERSION = 2  # bump when the menu changes, so the bot shows it once after an update
+MENU_LABELS = (MENU_FIND, MENU_NEWEST, MENU_LIST, MENU_APPLIED, MENU_SAVED, MENU_PROFILE, MENU_HELP)
+MENU_VERSION = 3  # bump when the menu changes, so the bot shows it once after an update
 
 
 def main_menu() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        [[MENU_FIND, MENU_LIST], [MENU_APPLIED, MENU_SAVED], [MENU_PROFILE, MENU_HELP]],
+        [[MENU_FIND, MENU_NEWEST], [MENU_LIST, MENU_APPLIED], [MENU_SAVED, MENU_PROFILE, MENU_HELP]],
         resize_keyboard=True,
         is_persistent=True,
         input_field_placeholder="Tap a button or type a command",
@@ -44,22 +46,30 @@ WELCOME_TEXT = (
     "1. Send me your resume as a <b>PDF</b>. I'll read your roles, skills and experience, "
     "and attach it when you apply by email.\n"
     "2. Check the result with /profile and fix anything with the /set commands.\n"
-    "3. Tap <b>🔎 Find new jobs</b>: jobs from LinkedIn, Naukri, Indeed and company career pages, "
-    "each with an <b>Apply</b> button. Job alerts then arrive on their own every few hours (/alerts).\n"
-    "4. <b>📋 Job list</b> shows your best recent matches; <b>📌 Applied jobs</b> shows where you applied.\n"
+    "3. Tap <b>🔎 Find new jobs</b>: jobs from company career pages and from the job-alert emails "
+    "LinkedIn, Naukri and Hirist send to your Gmail, each with an <b>Apply</b> button. New matches then "
+    "arrive on their own every 30 minutes (/alerts).\n"
+    "4. <b>📋 Job list</b> shows your best recent matches, <b>🆕 Newest jobs</b> every tech job in India "
+    "newest first, and <b>📌 Applied jobs</b> where you applied and what came back.\n"
     "5. Recruiter mails from your Gmail are summarised here, with reply drafts that are "
     "only sent when you tap Send (/mail).\n\n"
     "Send /help to see all commands."
 )
 
 WHATS_NEW_TEXT = (
-    "🆕 <b>New: apply from Telegram</b>\n\n"
-    "• Every job now has an <b>Apply</b> button. If the post has a recruiter email, I write the "
-    "application and attach your resume; you see it first, and it's only sent when you tap ✅ Send.\n"
-    "• Otherwise the button opens the job on LinkedIn, Naukri or the company site. "
-    "Tap ✅ Applied afterwards to keep track.\n"
-    "• <b>📋 Job list</b>: your best matches from the last 7 days, any time.\n"
-    "• <b>📌 Applied jobs</b>: everything you applied to.\n\n"
+    "🆕 <b>New: live jobs and application updates</b>\n\n"
+    "• <b>LinkedIn, Naukri, Hirist, Instahyre…</b> I now read the job-alert emails these sites send to "
+    "your Gmail and turn each job into a card with an Apply button. Turn on job alerts on each site "
+    "with this Gmail address (see /help), and new jobs reach you here within 30 minutes.\n"
+    "• <b>LinkedIn \"we're hiring\" posts</b> from the last week, found by web search. Many have the "
+    "recruiter's email, so 📧 Apply by email sends your resume straight to them.\n"
+    "• <b>Paste any hiring post</b> here (from LinkedIn, WhatsApp, Telegram…) and I'll turn it into a job "
+    "you can apply to by email.\n"
+    "• I search every <b>30 minutes</b> now, and 49 company career pages (Bosch, Freshworks, Swiggy, "
+    "Zscaler, Experian…).\n"
+    "• <b>🆕 Newest jobs</b>: every tech job in India from the last 3 days, newest first.\n"
+    "• <b>Application updates</b>: when a company replies, invites you or views your application, the "
+    "alert says which application it's about, and 📌 Applied jobs shows the latest news.\n\n"
     "Use the buttons below the message box."
 )
 
@@ -73,19 +83,29 @@ HELP_TEXT = (
     "/setlocation Kolkata, Bengaluru, Remote: replace locations\n"
     "/jobs: search for new matching jobs now\n"
     "/list: your best recent matches, to open and apply\n"
+    "/newest: every tech job in India from the last 3 days, newest first\n"
     "/applied: the jobs you applied to\n"
     "/saved: list the jobs you saved\n"
     "/alerts on|off: automatic job alerts\n"
     "/mail on|off: recruiter-mail alerts from Gmail\n"
     "/stats: jobs and mail counts\n"
     "/cancel: stop editing a reply or application draft\n"
-    "/help: show this list"
+    "/help: show this list\n\n"
+    "<b>Hiring posts</b>\n"
+    "Paste a \"we're hiring\" post here (with the recruiter's email or the post's link) and I'll make it "
+    "a job card with 📧 Apply by email. LinkedIn hiring posts from the last week are also searched for "
+    "you automatically.\n\n"
+    "<b>LinkedIn and Naukri jobs</b>\n"
+    "These sites don't allow bots, but they email you new jobs. Create job alerts on LinkedIn "
+    "(Jobs → search → Set alert), Naukri, Hirist and Instahyre with the Gmail address I read, and "
+    "I'll turn every alert email into job cards here."
 )
 
 # Shown in Telegram's command menu (owner's chat only).
 BOT_COMMANDS: list[tuple[str, str]] = [
     ("jobs", "Search for new matching jobs now"),
     ("list", "Best recent matches, to open and apply"),
+    ("newest", "Newest tech jobs in India"),
     ("applied", "Jobs you applied to"),
     ("saved", "List saved jobs"),
     ("alerts", "Job alerts on or off"),
@@ -189,7 +209,17 @@ def format_age(posted_at: datetime, now: datetime) -> str:
     return f"{hours}h ago" if hours < 48 else f"{hours // 24}d ago"
 
 
+def _link(url: str, text: str) -> str:
+    """An HTML link, or plain text when there is no address (a pasted post without one)."""
+    return f'<a href="{escape(url, quote=True)}">{escape(text)}</a>' if url else escape(text)
+
+
 def _source_link(job: Job, label: str) -> str:
+    if job.source == POST_SOURCE:
+        poster = poster_name(job.url)
+        return _link(job.url, "LinkedIn post") + (f" by {escape(poster)}" if poster else "")
+    if job.source == PASTED_SOURCE:
+        return _link(job.url, "a post you shared")
     if job.source == "company":
         label = f"{job.company or 'Company'} careers"
     if job.source == "jsearch":  # Google for Jobs: name the site the post is on (LinkedIn, Naukri.com...)
@@ -214,6 +244,8 @@ def format_job(job: Job, now: datetime, source_label: str) -> str:
     ]
     if job.matched_skills:
         lines.append(f"Skills matched: {escape(', '.join(job.matched_skills))}")
+    if job.source in (POST_SOURCE, PASTED_SOURCE) and job.description:
+        lines.append(f"💬 <i>{escape(excerpt(job.description))}</i>")
     if job.apply_email:
         lines.append(f"📧 Recruiter email in the post: {escape(job.apply_email)}")
     return "\n".join(lines)
@@ -226,6 +258,11 @@ def _short(text: str, limit: int = PUBLISHER_LABEL_LIMIT) -> str:
 
 def apply_link_buttons(job: Job, limit: int = 2) -> list[InlineKeyboardButton]:
     """'Apply on LinkedIn ↗', 'Apply on Naukri.com ↗'... or one 'Apply on the site ↗' for other sources."""
+    if job.source in (POST_SOURCE, PASTED_SOURCE):
+        if not job.url:
+            return []  # a pasted post without a link: Apply by email is the way
+        label = "💬 Open the LinkedIn post ↗" if "linkedin.com" in job.url else "🔗 Open the post ↗"
+        return [InlineKeyboardButton(label, url=job.url)]
     buttons = [
         InlineKeyboardButton(f"🚀 Apply on {_short(link.publisher)} ↗" if link.publisher else "🚀 Apply ↗", url=link.url)
         for link in job.apply_links[:limit]
@@ -242,7 +279,8 @@ def job_keyboard(job: Job) -> InlineKeyboardMarkup:
     if job.apply_email and job.status != JobStatus.APPLIED:
         rows.append([InlineKeyboardButton("📧 Apply by email (resume attached)",
                                           callback_data=f"{JOB_CALLBACK_PREFIX}:e:{job.fingerprint}")])
-    rows.append(apply_link_buttons(job))
+    if links := apply_link_buttons(job):
+        rows.append(links)
     rows.append([
         InlineKeyboardButton(
             f"{text} ✓" if job.status == status else text,
@@ -279,45 +317,69 @@ LIST_NUMBERS_PER_ROW = 5
 
 
 # Where a job came from, for list lines whose source doesn't name a publisher.
-_LIST_SOURCE = {"company": "Company careers", "remoteok": "Remote OK", "remotive": "Remotive", "adzuna": "Adzuna"}
+_LIST_SOURCE = {"company": "Company careers", "remoteok": "Remote OK", "remotive": "Remotive", "adzuna": "Adzuna",
+                POST_SOURCE: "LinkedIn post", PASTED_SOURCE: "Pasted post"}
 
 
 def _place(job: Job) -> str:
     return "Remote" if job.is_remote else escape(job.location.split(",")[0].strip()) or "India"
 
 
-def format_job_list(jobs: list[Job], now: datetime, days: int) -> str:
+LIST_CALLBACK_PREFIX = "jl"  # "jl:<view>:<page>"
+LIST_BEST, LIST_NEWEST = "b", "n"
+LIST_PAGE_SIZE = 10
+
+
+def format_job_list(jobs: list[Job], now: datetime, days: int, *, view: str = LIST_BEST, start: int = 0,
+                    total: int | None = None) -> str:
+    """One page of the job list. `jobs` is the page; `start` is how many came before it."""
+    total = len(jobs) if total is None else total
     if not jobs:
+        if view == LIST_NEWEST:
+            return f"🆕 No tech jobs in India from the last {days} days yet.\nTap 🔎 Find new jobs to search now."
         return (
             f"📋 No matches from the last {days} days yet.\n"
             "Tap 🔎 Find new jobs to search now, or widen your roles with /setrole."
         )
-    lines = [f"📋 <b>Your best matches</b> (last {days} days, not applied yet)", ""]
-    for number, job in enumerate(jobs, start=1):
-        where = escape(job.publisher) if job.publisher else _LIST_SOURCE.get(job.source, "")
+    if view == LIST_NEWEST:
+        head = f"🆕 <b>Newest tech jobs in India</b> ({total} from the last {days} days, newest first)"
+    else:
+        head = f"📋 <b>Your best matches</b> ({total} from the last {days} days, not applied yet)"
+    lines = [head, ""]
+    for number, job in enumerate(jobs, start=start + 1):
+        where = _LIST_SOURCE.get(job.source, "") if job.source in (POST_SOURCE, PASTED_SOURCE) or not job.publisher \
+            else escape(job.publisher)
         details = [escape(job.company[:30]) or "?", _place(job), format_age(job.posted_at, now)]
         if where:
             details.append(where)
         if job.apply_email:
             details.append("📧")
-        lines.append(
-            f'{number}. {score_badge(job.score)} {job.score}% · <a href="{escape(job.url, quote=True)}">'
-            f"{escape(job.title[:70])}</a>\n     {' · '.join(details)}"
-        )
+        lines.append(f"{number}. {score_badge(job.score)} {job.score}% · {_link(job.url, job.title[:70])}\n"
+                     f"     {' · '.join(details)}")
     lines += ["", "Tap a number to open the job with its <b>Apply</b> buttons. 📧 = apply by email."]
     return "\n".join(lines)
 
 
-def job_list_keyboard(jobs: list[Job]) -> InlineKeyboardMarkup | None:
-    if not jobs:
-        return None
+def job_list_keyboard(jobs: list[Job], *, view: str = LIST_BEST, page: int = 0, pages: int = 1,
+                      start: int = 0) -> InlineKeyboardMarkup:
     buttons = [
         InlineKeyboardButton(str(number), callback_data=f"{JOB_CALLBACK_PREFIX}:v:{job.fingerprint}")
-        for number, job in enumerate(jobs, start=1)
+        for number, job in enumerate(jobs, start=start + 1)
     ]
-    return InlineKeyboardMarkup(
-        [buttons[i : i + LIST_NUMBERS_PER_ROW] for i in range(0, len(buttons), LIST_NUMBERS_PER_ROW)]
-    )
+    rows = [buttons[i : i + LIST_NUMBERS_PER_ROW] for i in range(0, len(buttons), LIST_NUMBERS_PER_ROW)]
+    paging = []
+    if page > 0:
+        paging.append(InlineKeyboardButton("◀ Back", callback_data=f"{LIST_CALLBACK_PREFIX}:{view}:{page - 1}"))
+    if page + 1 < pages:
+        paging.append(InlineKeyboardButton(f"More ▶ ({page + 2}/{pages})",
+                                           callback_data=f"{LIST_CALLBACK_PREFIX}:{view}:{page + 1}"))
+    if paging:
+        rows.append(paging)
+    if view == LIST_NEWEST:
+        rows.append([InlineKeyboardButton("📋 Best matches", callback_data=f"{LIST_CALLBACK_PREFIX}:{LIST_BEST}:0")])
+    else:
+        rows.append([InlineKeyboardButton("🆕 Newest tech jobs", callback_data=f"{LIST_CALLBACK_PREFIX}:{LIST_NEWEST}:0")])
+    return InlineKeyboardMarkup(rows)
 
 
 def format_applied(applications: list[Application], counts: dict[str, int], tz: ZoneInfo) -> str:
@@ -338,7 +400,11 @@ def format_applied(applications: list[Application], counts: dict[str, int], tz: 
             f"🚀 on {escape(app.publisher)}" if app.publisher else "🚀 on the site")
         place = "Remote" if app.is_remote else escape(app.location.split(",")[0])
         details = " · ".join(p for p in (escape(app.company[:30]), place, how, when) if p)
-        lines.append(f'{number}. <a href="{escape(app.url, quote=True)}">{escape(app.title[:70])}</a>\n     {details}')
+        line = f"{number}. {_link(app.url, app.title[:70])}\n     {details}"
+        if app.last_update and app.last_update_at:
+            emoji, label = MAIL_CATEGORY_LABELS.get(app.last_update, MAIL_CATEGORY_LABELS[MailCategory.OTHER])
+            line += f"\n     {emoji} {label} · {app.last_update_at.astimezone(tz):%d %b %H:%M}"
+        lines.append(line)
     if total > len(applications):
         lines += ["", f"Showing the latest {len(applications)} of {total}."]
     return "\n".join(lines)
@@ -477,7 +543,10 @@ def format_mail_alert(mail: StoredMail, tz: ZoneInfo) -> str:
     meta = f"🕒 {format_clock(received, datetime.now(tz))}"
     if mail.needs_reply:
         meta += " · ↩️ reply needed"
-    lines = [f"{emoji} <b>{label}</b> · {sender}", f"<b>Subject:</b> {escape(mail.subject) or '(no subject)'}"]
+    lines = [f"{emoji} <b>{label}</b> · {sender}"]
+    if mail.application_label:
+        lines.append(f"📌 About your application: <b>{escape(mail.application_label)}</b>")
+    lines.append(f"<b>Subject:</b> {escape(mail.subject) or '(no subject)'}")
     if mail.summary:
         lines.append(f"<i>{escape(mail.summary)}</i>")
     return "\n".join([*lines, meta])

@@ -135,6 +135,43 @@ async def test_greenhouse_descriptions_are_cached_between_runs():
     assert sum(u.endswith("/jobs/11") for u in requests) == 1
 
 
+SMARTRECRUITERS_LIST = {"content": [
+    {"id": "744", "name": "Full Stack Developer", "releasedDate": (NOW - timedelta(days=1)).isoformat(),
+     "company": {"identifier": "Freshworks", "name": "Freshworks"},
+     "location": {"city": "Bengaluru", "region": "", "country": "in", "remote": False}},
+    {"id": "745", "name": "Advisory Account Manager", "releasedDate": NOW.isoformat(),
+     "company": {"identifier": "Freshworks"}, "location": {"city": "Chennai", "country": "in"}},
+    {"id": "746", "name": "Backend Engineer", "releasedDate": (NOW - timedelta(days=30)).isoformat(),
+     "company": {"identifier": "Freshworks"}, "location": {"city": "Chennai", "country": "in"}},
+]}
+SMARTRECRUITERS_DETAIL = {"jobAd": {"sections": {
+    "companyDescription": {"text": "<p>About Freshworks</p>"},
+    "jobDescription": {"text": "<p>Build APIs</p>"},
+    "qualifications": {"text": "<ul><li>Node.js</li><li>React</li></ul>"},
+}}}
+
+
+async def test_smartrecruiters_keeps_recent_tech_jobs_in_india():
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        if str(request.url).endswith("/postings/744"):
+            return httpx.Response(200, json=SMARTRECRUITERS_DETAIL)
+        return httpx.Response(200, json=SMARTRECRUITERS_LIST)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        source = CompanyBoardsSource(client, parse_boards("smartrecruiters:freshworks=Freshworks"))
+        (job,) = await source.search(["Dev"], [])
+        await source.search(["Dev"], [])
+    assert (job.title, job.company, job.location) == ("Full Stack Developer", "Freshworks", "Bengaluru, India")
+    assert job.url == "https://jobs.smartrecruiters.com/Freshworks/744"
+    assert job.description.startswith("Node.js React Build APIs")  # requirements first
+    assert "country=in" in requests[0]
+    assert sum(u.endswith("/postings/744") for u in requests) == 1  # described once, then cached
+    assert not any(u.endswith(("/postings/745", "/postings/746")) for u in requests)  # sales role, too old
+
+
 def test_company_job_message_credits_the_company():
     job = make_job(source="company", company="Paytm", url="https://jobs.lever.co/paytm/a1", score=70)
     assert 'via <a href="https://jobs.lever.co/paytm/a1">Paytm careers</a>' in format_job(job, NOW, "Company careers")

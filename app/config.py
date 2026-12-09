@@ -26,7 +26,10 @@ DEFAULT_COMPANY_BOARDS = (
     "greenhouse:elastic,ashby:snowflake,lever:mindtickle=MindTickle,ashby:airwallex,greenhouse:twilio,"
     "greenhouse:agoda,lever:nium,greenhouse:glance,ashby:clickhouse=ClickHouse,lever:fampay=FamPay,"
     "greenhouse:newrelic=New Relic,greenhouse:datadog,greenhouse:singlestore=SingleStore,"
-    "greenhouse:observeai=Observe.AI,greenhouse:mixpanel,greenhouse:yugabyte=YugabyteDB"
+    "greenhouse:observeai=Observe.AI,greenhouse:mixpanel,greenhouse:yugabyte=YugabyteDB,"
+    "greenhouse:zscaler=Zscaler,ashby:sarvam=Sarvam AI,greenhouse:sumologic=Sumo Logic,ashby:openai=OpenAI,"
+    "smartrecruiters:boschgroup=Bosch,smartrecruiters:freshworks=Freshworks,smartrecruiters:experian=Experian,"
+    "smartrecruiters:westerndigital=Western Digital,smartrecruiters:swiggy=Swiggy"
 )
 JSEARCH_DATE_WINDOWS = {"today": 24, "3days": 72, "week": 168}  # JSearch date_posted -> max job age in hours
 
@@ -65,7 +68,13 @@ class Settings(BaseSettings):
     jsearch_daily_limit: int = 6
     jsearch_queries_per_run: int = 1
     jsearch_date_posted: str = "3days"  # today | 3days | week
-    job_search_interval_hours: float = 6
+    # LinkedIn "we're hiring" posts via Tavily web search (free plan: 1,000 searches a month)
+    linkedin_posts_enabled: bool = True
+    tavily_api_key: SecretStr = SecretStr("")
+    linkedin_posts_monthly_limit: int = 900
+    linkedin_posts_daily_limit: int = 28
+    job_search_interval_hours: float = 0.5  # free sources are cheap to ask; paid ones pace themselves
+    job_alert_mails: bool = True  # read LinkedIn / Naukri / Hirist... job-alert emails in Gmail
     min_score: int = 40
     company_boards: str = DEFAULT_COMPANY_BOARDS
     company_boards_max_age_days: int = 7
@@ -156,7 +165,8 @@ class Settings(BaseSettings):
             raise ValueError("JSEARCH_DATE_POSTED must be today, 3days or week")
         return value
 
-    @field_validator("jsearch_monthly_limit", "jsearch_daily_limit", "jsearch_queries_per_run", "apply_daily_limit")
+    @field_validator("jsearch_monthly_limit", "jsearch_daily_limit", "jsearch_queries_per_run", "apply_daily_limit",
+                     "linkedin_posts_monthly_limit", "linkedin_posts_daily_limit")
     @classmethod
     def _not_negative(cls, value: int) -> int:
         if value < 0:
@@ -184,6 +194,7 @@ class Settings(BaseSettings):
             self.mongo_uri.get_secret_value(),
             self.adzuna_app_key.get_secret_value(),
             self.rapidapi_key.get_secret_value(),
+            self.tavily_api_key.get_secret_value(),
             self.gmail_app_password.get_secret_value(),
         ]
         mongo_password = urlsplit(self.mongo_uri.get_secret_value()).password

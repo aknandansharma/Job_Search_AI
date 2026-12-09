@@ -23,11 +23,42 @@ _OPEN_TO_INDIA = re.compile(r"\b(worldwide|anywhere|global|globally|asia|apac|ap
 _INDIA_PLACES = re.compile(
     r"\b(india|bengaluru|bangalore|mumbai|navi mumbai|pune|hyderabad|gurgaon|gurugram|noida|delhi|new delhi|"
     r"chennai|kolkata|ahmedabad|jaipur|kochi|chandigarh|indore|coimbatore|thiruvananthapuram|trivandrum|"
-    r"mysuru|mysore|bhubaneswar|nagpur|lucknow|vadodara|surat|goa|ncr)\b",
+    r"mysuru|mysore|bhubaneswar|nagpur|lucknow|vadodara|surat|goa|ncr|visakhapatnam|vizag|vijayawada|"
+    r"warangal|tirupati|bareilly|kanpur|varanasi|prayagraj|allahabad|agra|meerut|ghaziabad|faridabad|"
+    r"greater noida|mohali|ludhiana|amritsar|jalandhar|dehradun|shimla|jammu|srinagar|bhopal|gwalior|"
+    r"jabalpur|raipur|ranchi|patna|guwahati|siliguri|durgapur|cuttack|thane|nashik|aurangabad|kolhapur|"
+    r"gandhinagar|rajkot|jodhpur|udaipur|mangalore|mangaluru|hubli|belgaum|belagavi|madurai|trichy|"
+    r"tiruchirappalli|salem|vellore|kozhikode|calicut|thrissur|puducherry|pondicherry|manipal)\b",
     re.IGNORECASE,
 )
 
-__all__ = ["Job", "JobSource", "SourceSkipped", "get_json", "html_to_text", "parse_datetime"]
+# Tech roles: the titles a software / data / infra / QA person applies to. Sales, HR and finance
+# titles are excluded even when they mention a tech word ("Sales Engineer", "Tech Recruiter").
+_TECH_TITLE = re.compile(
+    r"\b(engineer(?:ing)?|engg|developer|development|programmer|coder|sde|swe|sdet|software|front[- ]?end|"
+    r"back[- ]?end|full[- ]?stack|mern|mean|devops|devsecops|sre|site reliability|data|machine learning|ml|ai|"
+    r"llm|genai|nlp|computer vision|android|ios|mobile|flutter|react(?:\.?js)?|node(?:\.?js)?|angular|vue|"
+    r"java|python|golang|\.net|dotnet|php|ruby|rails|rust|scala|kotlin|swift|qa|quality assurance|tester|"
+    r"testing|automation|cloud|aws|azure|gcp|platform|infrastructure|infra|security|cyber|architect|"
+    r"tech(?:nical)? lead|cto|web|database|dba|etl|salesforce developer|embedded|firmware|blockchain|"
+    r"solidity|game developer|unity|ui developer|analytics engineer|bi developer|it support engineer)\b",
+    re.IGNORECASE,
+)
+_NOT_TECH_TITLE = re.compile(
+    r"\b(sales|account (?:executive|manager|director)|recruit(?:er|ing|ment)|talent acquisition|marketing|"
+    r"human resources|hrbp|finance|accountant|legal|counsel|paralegal|business development|bdr|sdr|"
+    r"customer success manager|office manager|executive assistant|copywriter|content writer|instructor|"
+    r"trainer|teacher|faculty|tutor|professor|lecturer|real estate|telecaller|tele-?sales)\b",
+    re.IGNORECASE,
+)
+
+__all__ = ["Job", "JobSource", "SourceSkipped", "get_json", "html_to_text", "is_tech_title", "parse_datetime",
+           "post_json"]
+
+
+def is_tech_title(title: str) -> bool:
+    """True for software, data, infra and QA roles; False for sales, HR, finance and the like."""
+    return bool(_TECH_TITLE.search(title)) and not _NOT_TECH_TITLE.search(title)
 
 
 class JobSource(Protocol):
@@ -61,6 +92,22 @@ async def get_json(
     attempts: int = 3,
 ) -> Any:
     """GET JSON with a timeout and backoff on 429, 5xx and network errors."""
+    return await _request_json(client, "GET", url, params=params, headers=headers, attempts=attempts)
+
+
+async def post_json(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    body: dict[str, Any],
+    headers: dict[str, str] | None = None,
+    attempts: int = 3,
+) -> Any:
+    """POST a JSON body and read JSON back, with the same timeout and backoff as get_json."""
+    return await _request_json(client, "POST", url, json=body, headers=headers, attempts=attempts)
+
+
+async def _request_json(client: httpx.AsyncClient, method: str, url: str, *, attempts: int, **kwargs: Any) -> Any:
     try:
         async for attempt in AsyncRetrying(
             retry=retry_if_exception(_is_retryable),
@@ -69,7 +116,7 @@ async def get_json(
             reraise=True,
         ):
             with attempt:
-                response = await client.get(url, params=params, headers=headers)
+                response = await client.request(method, url, **kwargs)
                 if response.status_code == 429 or response.status_code >= 500:
                     raise _RetryableStatus(response)
                 response.raise_for_status()
@@ -122,6 +169,23 @@ def split_locations(locations: list[str]) -> list[str]:
 def remote_region_ok(location: str) -> bool:
     """True if a remote job's allowed region includes India (or none is stated)."""
     return not location.strip() or bool(_OPEN_TO_INDIA.search(location))
+
+
+def names_india_place(text: str) -> bool:
+    return bool(_INDIA_PLACES.search(text))
+
+
+def trim_to_places(text: str) -> str:
+    """'Hyderabad For more information' -> 'Hyderabad': cut after the last place named (or remote/India)."""
+    ends = [m.end() for m in _INDIA_PLACES.finditer(text)]
+    ends += [m.end() for m in re.finditer(r"\b(?:india|remote|hybrid)\b", text, re.IGNORECASE)]
+    return text[: max(ends)].strip(" ,-") if ends else text
+
+
+def find_india_place(text: str) -> str | None:
+    """The first Indian city or region named in the text, as written there."""
+    match = _INDIA_PLACES.search(text)
+    return match.group(0) if match else None
 
 
 def in_or_open_to_india(location: str, is_remote: bool) -> bool:

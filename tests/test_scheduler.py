@@ -195,7 +195,7 @@ async def test_alerts_status_and_bad_argument(replies):
     context = make_context(services)
     await handlers_jobs.alerts_command(command("/alerts"), context)
     text = replies.call_args.args[0]
-    assert "Job alerts are <b>on</b>" in text and "every 6 hours" in text and "23:00–07:00" in text
+    assert "Job alerts are <b>on</b>" in text and "every 30 minutes" in text and "23:00–07:00" in text
 
     context.args = ["maybe"]
     await handlers_jobs.alerts_command(command("/alerts maybe"), context)

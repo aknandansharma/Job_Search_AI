@@ -118,6 +118,8 @@ class StoredMail(BaseModel):
     draft: str = ""
     draft_version: int = 0
     draft_message_id: int | None = None  # Telegram message showing the latest draft
+    application_fp: str | None = None  # the job application this mail is about, if any
+    application_label: str = ""  # "Full Stack Developer at Acme"
     created_at: datetime | None = None
     sent_at: datetime | None = None
 
