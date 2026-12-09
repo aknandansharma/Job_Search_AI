@@ -1,8 +1,9 @@
-"""Collection access: profile, state, jobs and mails."""
+"""Collection access: profile, state, jobs, mails, applications and files."""
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -10,6 +11,7 @@ from pymongo import DESCENDING, ReturnDocument
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import BulkWriteError, DuplicateKeyError
 
+from app.models.application import APPLIED_STATUSES, Application, ApplicationStatus, ApplyMethod
 from app.models.job import Job, JobStatus
 from app.models.mail import MailClassification, MailStatus, StoredMail
 from app.models.profile import ParsedResume, Profile, experience_range
@@ -204,6 +206,17 @@ class JobRepository:
         cursor = self._col.find({"status": status.value}).sort("status_changed_at", DESCENDING).limit(limit)
         return [Job.model_validate(d) for d in await cursor.to_list(limit)]
 
+    async def get_by_fingerprint(self, fingerprint: str) -> Job | None:
+        doc = await self._col.find_one({"fingerprint": fingerprint})
+        return Job.model_validate(doc) if doc else None
+
+    async def find_recent(self, since: datetime, statuses: list[JobStatus], limit: int = 1000) -> list[Job]:
+        """Jobs posted since `since` in any of `statuses` (for the job list)."""
+        docs = await self._col.find(
+            {"status": {"$in": [s.value for s in statuses]}, "posted_at": {"$gte": since}}
+        ).to_list(limit)
+        return [Job.model_validate(d) for d in docs]
+
     async def count_by_status(self) -> dict[str, int]:
         return {status.value: await self._col.count_documents({"status": status.value}) for status in JobStatus}
 
@@ -289,3 +302,170 @@ class MailRepository:
 
     async def count_by_status(self) -> dict[str, int]:
         return {status.value: await self._col.count_documents({"status": status.value}) for status in MailStatus}
+
+
+class ApplicationRepository:
+    """The `applications` collection: one document per job, keyed by the job's fingerprint.
+
+    An email application goes DRAFTED -> SENDING (claimed by one Send tap) -> SENT. A job you applied
+    to on its site is MARKED. SENT and MARKED are final: a draft never overwrites them.
+    """
+
+    def __init__(self, db: AsyncDatabase) -> None:
+        self._col = db["applications"]
+
+    async def get(self, fingerprint: str) -> Application | None:
+        doc = await self._col.find_one({"_id": fingerprint})
+        return Application.from_document(doc) if doc else None
+
+    async def save_draft(self, job: Job, to_email: str, subject: str, body: str, ai_written: bool) -> Application | None:
+        """Store a new email draft (version + 1). None if you already applied to this job."""
+        now = _now()
+        fields = {
+            **Application.job_fields(job),
+            "method": ApplyMethod.EMAIL.value,
+            "status": ApplicationStatus.DRAFTED.value,
+            "to_email": to_email,
+            "subject": subject,
+            "body": body,
+            "ai_written": ai_written,
+            "updated_at": now,
+        }
+        fields.pop("fingerprint")
+        existing = await self.get(job.fingerprint)
+        if existing is None:
+            try:
+                await self._col.insert_one({"_id": job.fingerprint, **fields, "draft_version": 1, "created_at": now})
+            except DuplicateKeyError:  # a parallel tap stored one first
+                return None
+            return await self.get(job.fingerprint)
+        if existing.status in (*APPLIED_STATUSES, ApplicationStatus.SENDING):
+            return None
+        doc = await self._col.find_one_and_update(
+            {"_id": job.fingerprint, "status": {"$in": [ApplicationStatus.DRAFTED.value, ApplicationStatus.CANCELLED.value]}},
+            {"$set": fields, "$inc": {"draft_version": 1}},
+            return_document=ReturnDocument.AFTER,
+        )
+        return Application.from_document(doc) if doc else None
+
+    async def save_edit(self, fingerprint: str, body: str, ai_written: bool) -> Application | None:
+        """Replace an open draft's text (version + 1)."""
+        doc = await self._col.find_one_and_update(
+            {"_id": fingerprint, "status": ApplicationStatus.DRAFTED.value},
+            {"$set": {"body": body, "ai_written": ai_written, "updated_at": _now()}, "$inc": {"draft_version": 1}},
+            return_document=ReturnDocument.AFTER,
+        )
+        return Application.from_document(doc) if doc else None
+
+    async def set_draft_message(self, fingerprint: str, message_id: int) -> None:
+        await self._col.update_one({"_id": fingerprint}, {"$set": {"draft_message_id": message_id}})
+
+    async def claim_for_sending(self, fingerprint: str, version: int) -> Application | None:
+        """Atomically move this exact draft version to SENDING, so a double tap sends once."""
+        doc = await self._col.find_one_and_update(
+            {"_id": fingerprint, "status": ApplicationStatus.DRAFTED.value, "draft_version": version},
+            {"$set": {"status": ApplicationStatus.SENDING.value, "updated_at": _now()}},
+            return_document=ReturnDocument.AFTER,
+        )
+        return Application.from_document(doc) if doc else None
+
+    async def release_claim(self, fingerprint: str) -> None:
+        await self._col.update_one(
+            {"_id": fingerprint, "status": ApplicationStatus.SENDING.value},
+            {"$set": {"status": ApplicationStatus.DRAFTED.value, "updated_at": _now()}},
+        )
+
+    async def mark_sent(self, fingerprint: str, message_id: str) -> Application | None:
+        now = _now()
+        doc = await self._col.find_one_and_update(
+            {"_id": fingerprint, "status": ApplicationStatus.SENDING.value},
+            {"$set": {"status": ApplicationStatus.SENT.value, "message_id": message_id, "applied_at": now,
+                      "updated_at": now}},
+            return_document=ReturnDocument.AFTER,
+        )
+        return Application.from_document(doc) if doc else None
+
+    async def discard(self, fingerprint: str) -> Application | None:
+        doc = await self._col.find_one_and_update(
+            {"_id": fingerprint, "status": ApplicationStatus.DRAFTED.value},
+            {"$set": {"status": ApplicationStatus.CANCELLED.value, "updated_at": _now()}},
+            return_document=ReturnDocument.AFTER,
+        )
+        return Application.from_document(doc) if doc else None
+
+    async def mark_applied_on_site(self, job: Job) -> Application:
+        """Record that you applied on the job's site. An email you already sent stays as it is."""
+        existing = await self.get(job.fingerprint)
+        if existing and existing.applied:
+            return existing
+        now = _now()
+        fields = {**Application.job_fields(job), "method": ApplyMethod.SITE.value,
+                  "status": ApplicationStatus.MARKED.value, "applied_at": now, "updated_at": now}
+        fields.pop("fingerprint")
+        doc = await self._col.find_one_and_update(
+            {"_id": job.fingerprint},
+            {"$set": fields, "$setOnInsert": {"created_at": now, "draft_version": 0}},
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+        )
+        return Application.from_document(doc)
+
+    async def applied_fingerprints(self, fingerprints: list[str]) -> set[str]:
+        """Which of these jobs you already applied to."""
+        docs = await self._col.find(
+            {"_id": {"$in": fingerprints}, "status": {"$in": [s.value for s in APPLIED_STATUSES]}}, {"_id": 1}
+        ).to_list(None)
+        return {d["_id"] for d in docs}
+
+    async def list_applied(self, limit: int = 30) -> list[Application]:
+        cursor = (
+            self._col.find({"status": {"$in": [s.value for s in APPLIED_STATUSES]}})
+            .sort("applied_at", DESCENDING)
+            .limit(limit)
+        )
+        return [Application.from_document(d) for d in await cursor.to_list(limit)]
+
+    async def count_applied(self) -> dict[str, int]:
+        """{'email': n, 'site': n} for applications you made."""
+        counts: dict[str, int] = {}
+        for method in ApplyMethod:
+            counts[method.value] = await self._col.count_documents(
+                {"method": method.value, "status": {"$in": [s.value for s in APPLIED_STATUSES]}}
+            )
+        return counts
+
+
+@dataclass(frozen=True)
+class StoredFile:
+    data: bytes
+    filename: str
+    sha256: str
+    uploaded_at: datetime | None
+
+    @property
+    def size(self) -> int:
+        return len(self.data)
+
+
+class FileRepository:
+    """Small files kept in MongoDB, so every copy of the bot (Mac or server) has them: your resume PDF."""
+
+    RESUME_ID = "resume"
+
+    def __init__(self, db: AsyncDatabase) -> None:
+        self._col = db["files"]
+
+    async def save_resume(self, data: bytes, filename: str, sha256: str) -> None:
+        await self._col.update_one(
+            {"_id": self.RESUME_ID},
+            {"$set": {"data": data, "filename": filename, "sha256": sha256, "content_type": "application/pdf",
+                      "size": len(data), "uploaded_at": _now()}},
+            upsert=True,
+        )
+
+    async def get_resume(self) -> StoredFile | None:
+        doc = await self._col.find_one({"_id": self.RESUME_ID})
+        if not doc or not doc.get("data"):
+            return None
+        return StoredFile(bytes(doc["data"]), doc.get("filename") or "resume.pdf", doc.get("sha256") or "",
+                          doc.get("uploaded_at"))

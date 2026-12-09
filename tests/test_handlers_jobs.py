@@ -15,7 +15,7 @@ from app.models.job import JobStatus
 from app.services.container import SERVICES_KEY
 from app.services.job_search import SearchOutcome, SourceReport
 from tests.conftest import OWNER_CHAT_ID, STRANGER_CHAT_ID
-from tests.fakes import FakeSource, make_job, make_profile, make_services
+from tests.fakes import FakeSource, make_job, make_services
 
 NOW = datetime.now(UTC)
 
@@ -147,8 +147,11 @@ async def test_jobs_sends_each_match_once(replies, status_message):
     assert first["chat_id"] == OWNER_CHAT_ID and "match" in first["text"]
 
     await handlers_jobs.jobs_command(command("/jobs"), context)
-    assert context.bot.send_message.await_count == 2  # nothing repeated
+    assert context.bot.send_message.await_count == 3  # no job card repeated, only the job list
     assert "No new matching jobs" in status_message.edit_text.call_args.args[0]
+    job_list = context.bot.send_message.await_args.kwargs
+    assert "Your best matches" in job_list["text"]
+    assert [b.text for b in job_list["reply_markup"].inline_keyboard[0]] == ["1", "2"]
 
 
 async def test_buttons_update_status_and_saved_lists_it(replies, monkeypatch):

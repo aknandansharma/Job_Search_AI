@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import sys
 import time
@@ -14,13 +15,20 @@ from telegram import BotCommand, BotCommandScopeChat, Update
 from telegram.constants import ParseMode
 from telegram.ext import Application, ApplicationBuilder, ContextTypes, TypeHandler
 
-from app.bot import handlers_jobs, handlers_mail, handlers_profile
+from app.bot import handlers_apply, handlers_jobs, handlers_mail, handlers_profile
 from app.bot.auth import block_strangers, is_owner
-from app.bot.formatters import BOT_COMMANDS
+from app.bot.formatters import BOT_COMMANDS, MENU_VERSION, WHATS_NEW_TEXT, main_menu
 from app.config import Settings, get_settings
 from app.db import mongo
 from app.health import HealthCheck, HealthServer, create_app
-from app.db.repositories import JobRepository, MailRepository, ProfileRepository, StateRepository
+from app.db.repositories import (
+    ApplicationRepository,
+    FileRepository,
+    JobRepository,
+    MailRepository,
+    ProfileRepository,
+    StateRepository,
+)
 from app.logging_setup import setup_logging
 from app.scheduler import jobs as scheduler
 from app.services.ai_client import AIClient
@@ -41,6 +49,7 @@ logger = logging.getLogger(__name__)
 MONGO_CLIENT_KEY = "mongo_client"
 HTTP_CLIENT_KEY = "http_client"
 HEALTH_SERVER_KEY = "health_server"
+MENU_VERSION_KEY = "menu_version"
 
 
 def build_sources(settings: Settings, http: httpx.AsyncClient, state: StateRepository) -> list[JobSource]:
@@ -58,9 +67,39 @@ def build_sources(settings: Settings, http: httpx.AsyncClient, state: StateRepos
             )
         )
     sources += [RemotiveSource(http, state), RemoteOKSource(http, state)]
-    if settings.jsearch_enabled:
-        sources.append(JSearchSource(http, settings.rapidapi_key.get_secret_value()))
+    if settings.jsearch_enabled:  # LinkedIn, Naukri, Indeed... via Google for Jobs; skipped until RAPIDAPI_KEY is set
+        sources.append(
+            JSearchSource(
+                http,
+                settings.rapidapi_key.get_secret_value(),
+                state,
+                monthly_limit=settings.jsearch_monthly_limit,
+                daily_limit=settings.jsearch_daily_limit,
+                queries_per_run=settings.jsearch_queries_per_run,
+                date_posted=settings.jsearch_date_posted,
+                tz=settings.tz,
+            )
+        )
     return sources
+
+
+async def move_local_resume(files: FileRepository) -> None:
+    """Older versions kept the resume only in data/resume.pdf; keep it in MongoDB so every copy has it."""
+    path = handlers_profile.RESUME_PATH
+    if path.is_file() and await files.get_resume() is None:
+        data = path.read_bytes()
+        await files.save_resume(data, path.name, hashlib.sha256(data).hexdigest())
+        logger.info("Moved the resume from %s into MongoDB", path.name)
+
+
+async def show_whats_new(application: Application, settings: Settings, state: StateRepository) -> None:
+    """Once per menu version: tell the owner what changed and show the menu buttons."""
+    if (await state.get(MENU_VERSION_KEY, 0) or 0) >= MENU_VERSION:
+        return
+    await application.bot.send_message(
+        settings.allowed_chat_id, WHATS_NEW_TEXT, parse_mode=ParseMode.HTML, reply_markup=main_menu()
+    )
+    await state.set(MENU_VERSION_KEY, MENU_VERSION)
 
 
 def make_health_check(application: Application) -> HealthCheck:
@@ -102,6 +141,7 @@ async def on_startup(application: Application) -> None:
     state = StateRepository(db)
     jobs = JobRepository(db)
     mails = MailRepository(db)
+    files = FileRepository(db)
     ai = AIClient(settings, state)
     sources = build_sources(settings, http, state)
     reader = watcher = sender = None
@@ -124,6 +164,8 @@ async def on_startup(application: Application) -> None:
         mail_reader=reader,
         mail_watcher=watcher,
         mail_sender=sender,
+        applications=ApplicationRepository(db),
+        files=files,
     )
     try:
         await application.bot.set_my_commands(
@@ -138,6 +180,11 @@ async def on_startup(application: Application) -> None:
         await application.bot.send_message(settings.allowed_chat_id, text)
 
     ai.set_limit_alert(warn_owner)
+    try:
+        await move_local_resume(files)
+        await show_whats_new(application, settings, state)
+    except Exception:
+        logger.warning("Startup extras failed", exc_info=True)
     if settings.health_port:
         health = HealthServer(create_app(make_health_check(application)), settings.health_host, settings.health_port)
         health.start()
@@ -186,7 +233,9 @@ def build_application(settings: Settings) -> Application:
     application.add_handler(TypeHandler(Update, block_strangers), group=-1)
     handlers_profile.register(application)
     handlers_jobs.register(application)
+    handlers_apply.register(application)  # before handlers_mail: its global /cancel must not answer first
     handlers_mail.register(application)
+    handlers_jobs.register_menu(application)
     handlers_profile.register_fallback(application)
     application.add_error_handler(on_error)
     return application

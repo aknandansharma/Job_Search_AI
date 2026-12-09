@@ -13,7 +13,7 @@ from app.services.ai_client import AIClient
 from app.services.job_search import JobSearchService
 
 if TYPE_CHECKING:
-    from app.db.repositories import MailRepository
+    from app.db.repositories import ApplicationRepository, FileRepository, MailRepository
     from app.services.mail_reader import MailReader
     from app.services.mail_sender import MailSender
     from app.services.mail_watcher import MailWatcher
@@ -35,6 +35,8 @@ class Services:
     mail_reader: MailReader | None = None
     mail_watcher: MailWatcher | None = None
     mail_sender: MailSender | None = None
+    applications: ApplicationRepository | None = None
+    files: FileRepository | None = None
 
 
 def get_services(context: ContextTypes.DEFAULT_TYPE) -> Services:

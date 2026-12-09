@@ -45,3 +45,6 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
     await mails.create_index([("key", ASCENDING)], unique=True, name="key_unique")
     await mails.create_index([("status", ASCENDING)], name="status")
     await mails.create_index([("received_at", DESCENDING)], name="received_at_desc")
+
+    applications = db["applications"]  # _id is the job fingerprint, so one application per job
+    await applications.create_index([("status", ASCENDING), ("applied_at", DESCENDING)], name="status_applied_at")

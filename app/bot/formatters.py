@@ -7,8 +7,9 @@ from html import escape
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
 
+from app.models.application import Application, ApplyMethod
 from app.models.job import Job, JobStatus
 from app.models.mail import MailCategory, MailStatus, StoredMail
 from app.models.profile import Profile
@@ -17,16 +18,49 @@ from app.services.mail_sender import reply_subject
 if TYPE_CHECKING:
     from app.services.job_search import SearchOutcome
 
+# The menu under the message box (a reply keyboard). Tapping a button sends its text.
+MENU_FIND = "🔎 Find new jobs"
+MENU_LIST = "📋 Job list"
+MENU_APPLIED = "📌 Applied jobs"
+MENU_SAVED = "⭐ Saved jobs"
+MENU_PROFILE = "👤 Profile"
+MENU_HELP = "❓ Help"
+MENU_LABELS = (MENU_FIND, MENU_LIST, MENU_APPLIED, MENU_SAVED, MENU_PROFILE, MENU_HELP)
+MENU_VERSION = 2  # bump when the menu changes, so the bot shows it once after an update
+
+
+def main_menu() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [[MENU_FIND, MENU_LIST], [MENU_APPLIED, MENU_SAVED], [MENU_PROFILE, MENU_HELP]],
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="Tap a button or type a command",
+    )
+
+
 WELCOME_TEXT = (
     "👋 <b>Hi! I'm your Job Search AI assistant.</b>\n\n"
     "Here's how to start:\n"
-    "1. Send me your resume as a <b>PDF</b>. I'll read your roles, skills and experience.\n"
+    "1. Send me your resume as a <b>PDF</b>. I'll read your roles, skills and experience, "
+    "and attach it when you apply by email.\n"
     "2. Check the result with /profile and fix anything with the /set commands.\n"
-    "3. Send /jobs to see new matching jobs now. Job alerts then arrive on their own "
-    "every few hours (/alerts).\n"
-    "4. Recruiter mails from your Gmail are summarised here, with AI reply drafts that are "
+    "3. Tap <b>🔎 Find new jobs</b>: jobs from LinkedIn, Naukri, Indeed and company career pages, "
+    "each with an <b>Apply</b> button. Job alerts then arrive on their own every few hours (/alerts).\n"
+    "4. <b>📋 Job list</b> shows your best recent matches; <b>📌 Applied jobs</b> shows where you applied.\n"
+    "5. Recruiter mails from your Gmail are summarised here, with reply drafts that are "
     "only sent when you tap Send (/mail).\n\n"
     "Send /help to see all commands."
+)
+
+WHATS_NEW_TEXT = (
+    "🆕 <b>New: apply from Telegram</b>\n\n"
+    "• Every job now has an <b>Apply</b> button. If the post has a recruiter email, I write the "
+    "application and attach your resume; you see it first, and it's only sent when you tap ✅ Send.\n"
+    "• Otherwise the button opens the job on LinkedIn, Naukri or the company site. "
+    "Tap ✅ Applied afterwards to keep track.\n"
+    "• <b>📋 Job list</b>: your best matches from the last 7 days, any time.\n"
+    "• <b>📌 Applied jobs</b>: everything you applied to.\n\n"
+    "Use the buttons below the message box."
 )
 
 HELP_TEXT = (
@@ -38,17 +72,21 @@ HELP_TEXT = (
     "/setskills Node.js, React, MongoDB: replace skills\n"
     "/setlocation Kolkata, Bengaluru, Remote: replace locations\n"
     "/jobs: search for new matching jobs now\n"
+    "/list: your best recent matches, to open and apply\n"
+    "/applied: the jobs you applied to\n"
     "/saved: list the jobs you saved\n"
     "/alerts on|off: automatic job alerts\n"
     "/mail on|off: recruiter-mail alerts from Gmail\n"
     "/stats: jobs and mail counts\n"
-    "/cancel: stop editing a reply draft\n"
+    "/cancel: stop editing a reply or application draft\n"
     "/help: show this list"
 )
 
 # Shown in Telegram's command menu (owner's chat only).
 BOT_COMMANDS: list[tuple[str, str]] = [
     ("jobs", "Search for new matching jobs now"),
+    ("list", "Best recent matches, to open and apply"),
+    ("applied", "Jobs you applied to"),
     ("saved", "List saved jobs"),
     ("alerts", "Job alerts on or off"),
     ("mail", "Recruiter-mail alerts on or off"),
@@ -99,16 +137,18 @@ def format_profile(profile: Profile, tz: ZoneInfo, header: str = "👤 <b>Your p
 
 JOB_CALLBACK_PREFIX = "job"
 # Callback data is "job:<code>:<fingerprint>", always under Telegram's 64-byte limit.
+# Codes: s/n/a set the status (Save, Not relevant, Applied), v opens a job from the list, e = Apply by email.
 STATUS_CODES: dict[str, JobStatus] = {"s": JobStatus.SAVED, "n": JobStatus.NOT_RELEVANT, "a": JobStatus.APPLIED}
 _BUTTONS: list[tuple[str, JobStatus, str]] = [
     ("s", JobStatus.SAVED, "⭐ Save"),
     ("n", JobStatus.NOT_RELEVANT, "👎 Not relevant"),
     ("a", JobStatus.APPLIED, "✅ Applied"),
 ]
+PUBLISHER_LABEL_LIMIT = 18
 STATUS_TOASTS: dict[JobStatus, str] = {
     JobStatus.SAVED: "Saved ⭐ (see /saved)",
     JobStatus.NOT_RELEVANT: "Marked not relevant 👎",
-    JobStatus.APPLIED: "Marked as applied ✅",
+    JobStatus.APPLIED: "Added to 📌 Applied jobs ✅",
 }
 _SOURCE_HOMES = {
     "adzuna": "https://www.adzuna.in",
@@ -152,6 +192,9 @@ def format_age(posted_at: datetime, now: datetime) -> str:
 def _source_link(job: Job, label: str) -> str:
     if job.source == "company":
         label = f"{job.company or 'Company'} careers"
+    if job.source == "jsearch":  # Google for Jobs: name the site the post is on (LinkedIn, Naukri.com...)
+        return f'<a href="{escape(job.url, quote=True)}">{escape(job.publisher or label)}</a>'
+
     # Remotive and Remote OK require a link back to the job's page on their site.
     href = job.url if job.source in ("remotive", "remoteok", "company") else _SOURCE_HOMES.get(job.source)
     return f'<a href="{escape(href, quote=True)}">{escape(label)}</a>' if href else escape(label)
@@ -171,18 +214,43 @@ def format_job(job: Job, now: datetime, source_label: str) -> str:
     ]
     if job.matched_skills:
         lines.append(f"Skills matched: {escape(', '.join(job.matched_skills))}")
+    if job.apply_email:
+        lines.append(f"📧 Recruiter email in the post: {escape(job.apply_email)}")
     return "\n".join(lines)
 
 
+def _short(text: str, limit: int = PUBLISHER_LABEL_LIMIT) -> str:
+    text = text.strip()
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def apply_link_buttons(job: Job, limit: int = 2) -> list[InlineKeyboardButton]:
+    """'Apply on LinkedIn ↗', 'Apply on Naukri.com ↗'... or one 'Apply on the site ↗' for other sources."""
+    buttons = [
+        InlineKeyboardButton(f"🚀 Apply on {_short(link.publisher)} ↗" if link.publisher else "🚀 Apply ↗", url=link.url)
+        for link in job.apply_links[:limit]
+    ]
+    if not buttons:
+        label = "🚀 Apply on the site ↗" if job.source == "company" else "🚀 Open & apply ↗"
+        buttons.append(InlineKeyboardButton(label, url=job.url))
+    return buttons
+
+
 def job_keyboard(job: Job) -> InlineKeyboardMarkup:
-    status_row = [
+    """📧 Apply by email (when the post has a recruiter address), the apply links, then the status buttons."""
+    rows: list[list[InlineKeyboardButton]] = []
+    if job.apply_email and job.status != JobStatus.APPLIED:
+        rows.append([InlineKeyboardButton("📧 Apply by email (resume attached)",
+                                          callback_data=f"{JOB_CALLBACK_PREFIX}:e:{job.fingerprint}")])
+    rows.append(apply_link_buttons(job))
+    rows.append([
         InlineKeyboardButton(
             f"{text} ✓" if job.status == status else text,
             callback_data=f"{JOB_CALLBACK_PREFIX}:{code}:{job.fingerprint}",
         )
         for code, status, text in _BUTTONS
-    ]
-    return InlineKeyboardMarkup([[InlineKeyboardButton("Open job ↗", url=job.url)], status_row])
+    ])
+    return InlineKeyboardMarkup(rows)
 
 
 def format_search_summary(outcome: SearchOutcome, min_score: int) -> str:
@@ -202,8 +270,118 @@ def format_search_summary(outcome: SearchOutcome, min_score: int) -> str:
         if outcome.more_available:
             lines.append(f"{outcome.more_available} more waiting: send /jobs again to see them.")
     else:
-        lines.append("No new matching jobs right now. I'll only ever show you each job once.")
+        lines.append("No new matching jobs right now (each job is only sent once). Tap 📋 Job list to see "
+                     "your best recent matches again.")
     return "\n".join(lines)
+
+
+LIST_NUMBERS_PER_ROW = 5
+
+
+# Where a job came from, for list lines whose source doesn't name a publisher.
+_LIST_SOURCE = {"company": "Company careers", "remoteok": "Remote OK", "remotive": "Remotive", "adzuna": "Adzuna"}
+
+
+def _place(job: Job) -> str:
+    return "Remote" if job.is_remote else escape(job.location.split(",")[0].strip()) or "India"
+
+
+def format_job_list(jobs: list[Job], now: datetime, days: int) -> str:
+    if not jobs:
+        return (
+            f"📋 No matches from the last {days} days yet.\n"
+            "Tap 🔎 Find new jobs to search now, or widen your roles with /setrole."
+        )
+    lines = [f"📋 <b>Your best matches</b> (last {days} days, not applied yet)", ""]
+    for number, job in enumerate(jobs, start=1):
+        where = escape(job.publisher) if job.publisher else _LIST_SOURCE.get(job.source, "")
+        details = [escape(job.company[:30]) or "?", _place(job), format_age(job.posted_at, now)]
+        if where:
+            details.append(where)
+        if job.apply_email:
+            details.append("📧")
+        lines.append(
+            f'{number}. {score_badge(job.score)} {job.score}% · <a href="{escape(job.url, quote=True)}">'
+            f"{escape(job.title[:70])}</a>\n     {' · '.join(details)}"
+        )
+    lines += ["", "Tap a number to open the job with its <b>Apply</b> buttons. 📧 = apply by email."]
+    return "\n".join(lines)
+
+
+def job_list_keyboard(jobs: list[Job]) -> InlineKeyboardMarkup | None:
+    if not jobs:
+        return None
+    buttons = [
+        InlineKeyboardButton(str(number), callback_data=f"{JOB_CALLBACK_PREFIX}:v:{job.fingerprint}")
+        for number, job in enumerate(jobs, start=1)
+    ]
+    return InlineKeyboardMarkup(
+        [buttons[i : i + LIST_NUMBERS_PER_ROW] for i in range(0, len(buttons), LIST_NUMBERS_PER_ROW)]
+    )
+
+
+def format_applied(applications: list[Application], counts: dict[str, int], tz: ZoneInfo) -> str:
+    total = sum(counts.values())
+    if not applications:
+        return (
+            "📌 You haven't applied to any job yet.\n"
+            "Open a job and tap 📧 Apply by email, or apply on the site and tap ✅ Applied."
+        )
+    lines = [
+        f"📌 <b>Applied jobs</b> ({total}: 📧 {counts.get(ApplyMethod.EMAIL.value, 0)} by email · "
+        f"🚀 {counts.get(ApplyMethod.SITE.value, 0)} on the site)",
+        "",
+    ]
+    for number, app in enumerate(applications, start=1):
+        when = f"{app.applied_at.astimezone(tz):%d %b}" if app.applied_at else ""
+        how = f"📧 emailed {escape(app.to_email)}" if app.method == ApplyMethod.EMAIL and app.to_email else (
+            f"🚀 on {escape(app.publisher)}" if app.publisher else "🚀 on the site")
+        place = "Remote" if app.is_remote else escape(app.location.split(",")[0])
+        details = " · ".join(p for p in (escape(app.company[:30]), place, how, when) if p)
+        lines.append(f'{number}. <a href="{escape(app.url, quote=True)}">{escape(app.title[:70])}</a>\n     {details}')
+    if total > len(applications):
+        lines += ["", f"Showing the latest {len(applications)} of {total}."]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- apply by email
+
+APP_CALLBACK_PREFIX = "app"
+# "app:s:<fingerprint>:<version>" sends that exact draft; t = edit the text yourself, r = AI rewrite, c = cancel.
+
+
+def format_application_draft(app: Application, *, attachment: str, attachment_kb: int, placeholders: list[str],
+                             note: str = "") -> str:
+    lines = [
+        f"📧 <b>Application email</b> (version {app.draft_version})",
+        f"<b>Job:</b> {escape(app.title)}" + (f" · {escape(app.company)}" if app.company else ""),
+        f"<b>To:</b> {escape(app.to_email or '')}",
+        f"<b>Subject:</b> {escape(app.subject)}",
+        f"📎 {escape(attachment)} ({attachment_kb} KB)",
+        DRAFT_RULE,
+        escape(app.body),
+        DRAFT_RULE,
+    ]
+    if note:
+        lines.append(note)
+    if placeholders:
+        lines.append("⚠️ Fill these in before sending: " + escape(", ".join(placeholders)) + ". Tap ✏️ Edit text.")
+    lines.append("Nothing is sent until you tap ✅ Send.")
+    return "\n".join(lines)
+
+
+def application_keyboard(app: Application) -> InlineKeyboardMarkup:
+    prefix = f"{APP_CALLBACK_PREFIX}:%s:{app.fingerprint}"
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("✅ Send with resume", callback_data=f"{prefix % 's'}:{app.draft_version}")],
+            [
+                InlineKeyboardButton("✏️ Edit text", callback_data=prefix % "t"),
+                InlineKeyboardButton("🤖 AI rewrite", callback_data=prefix % "r"),
+                InlineKeyboardButton("❌ Cancel", callback_data=prefix % "c"),
+            ],
+        ]
+    )
 
 
 def format_saved(jobs: list[Job]) -> str:
@@ -394,6 +572,7 @@ def format_stats(
     last_job_run: datetime | None,
     last_mail_check: datetime | None,
     tz: ZoneInfo,
+    applications: dict[str, int] | None = None,
 ) -> str:
     seen = sum(jobs.get(s.value, 0) for s in JobStatus if s != JobStatus.NEW)
     now = datetime.now(tz)
@@ -403,6 +582,12 @@ def format_stats(
         f"💼 Jobs found: {sum(jobs.values())} · shown to you: {seen}",
         f"⭐ Saved: {jobs.get(JobStatus.SAVED.value, 0)} · ✅ Applied: {jobs.get(JobStatus.APPLIED.value, 0)}"
         f" · 👎 Not relevant: {jobs.get(JobStatus.NOT_RELEVANT.value, 0)}",
+        *(
+            [f"📌 Applications: {sum(applications.values())} (📧 {applications.get(ApplyMethod.EMAIL.value, 0)} by email"
+             f" · 🚀 {applications.get(ApplyMethod.SITE.value, 0)} on the site)"]
+            if applications is not None
+            else []
+        ),
         f"📬 Recruiter mails: {sum(mails.values())} · alerted: {_alerted(mails)}"
         f" · replied: {mails.get(MailStatus.SENT.value, 0)}",
         f"🤖 AI calls today: {ai_calls_today}",

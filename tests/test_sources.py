@@ -218,34 +218,83 @@ async def test_remoteok_skips_legal_item_uses_remoteok_url_and_caches():
 
 # ------------------------------------------------------------------ JSearch
 
-async def test_jsearch_parses_and_sends_rapidapi_headers():
+JSEARCH_ITEM = {
+    "job_id": "Qn7Ux3MQ1wNNVJRmAAAAAA==",
+    "job_title": "React Developer",
+    "employer_name": "Beta Labs",
+    "job_publisher": "LinkedIn",
+    "job_city": "Bengaluru",
+    "job_state": "Karnataka",
+    "job_country": "IN",
+    "job_is_remote": False,
+    "job_description": "React, Redux. Interested candidates can share their CV at talent@betalabs.in",
+    "job_apply_link": "https://www.linkedin.com/jobs/view/123",
+    "apply_options": [
+        {"publisher": "LinkedIn", "apply_link": "https://www.linkedin.com/jobs/view/123"},
+        {"publisher": "Naukri.com", "apply_link": "https://www.naukri.com/job-listings-456"},
+        {"publisher": "Bad", "apply_link": "javascript:alert(1)"},
+    ],
+    "job_posted_at_datetime_utc": (NOW - timedelta(hours=1)).isoformat(),
+}
+
+
+def jsearch(client, key="rapid-key", db=None, **limits):
+    return JSearchSource(client, key, StateRepository(db or FakeDB()), **limits)
+
+
+async def test_jsearch_parses_links_publisher_and_recruiter_email():
     seen: list[httpx.Request] = []
-    item = {
-        "job_id": "Qn7Ux3MQ1wNNVJRmAAAAAA==",
-        "job_title": "React Developer",
-        "employer_name": "Beta Labs",
-        "job_city": "Bengaluru",
-        "job_state": "Karnataka",
-        "job_country": "IN",
-        "job_is_remote": False,
-        "job_description": "React, Redux",
-        "job_apply_link": "https://example.com/apply",
-        "job_posted_at_datetime_utc": (NOW - timedelta(hours=1)).isoformat(),
-    }
 
     def handler(request):
         seen.append(request)
-        return httpx.Response(200, json={"status": "OK", "data": [item]})
+        return httpx.Response(200, json={"status": "OK", "data": [JSEARCH_ITEM, {"job_title": "no id"}]})
 
     async with client_for(handler) as client:
-        jobs = await JSearchSource(client, "rapid-key").search(["React Developer", "B", "C"], ["Bengaluru"])
-    assert len(seen) == 2  # capped at 2 calls a run
+        (job,) = await jsearch(client).search(["React Developer", "Node.js Developer"], ["Bengaluru"])
+    assert len(seen) == 1  # one role per run: the free plan has 200 requests a month
     assert seen[0].headers["X-RapidAPI-Key"] == "rapid-key"
-    assert seen[0].url.params["date_posted"] == "today"
-    assert jobs[0].location == "Bengaluru, Karnataka, IN"
+    assert seen[0].url.params["query"] == "React Developer jobs in India"
+    assert seen[0].url.params["date_posted"] == "3days" and seen[0].url.params["country"] == "in"
+    assert job.location == "Bengaluru, Karnataka, IN"
+    assert job.publisher == "LinkedIn" and job.url == "https://www.linkedin.com/jobs/view/123"
+    assert [(link.publisher, link.url) for link in job.apply_links] == [
+        ("LinkedIn", "https://www.linkedin.com/jobs/view/123"),
+        ("Naukri.com", "https://www.naukri.com/job-listings-456"),
+    ]  # the javascript: link is dropped
+    assert job.apply_email == "talent@betalabs.in"
+
+
+async def test_jsearch_rotates_roles_and_stays_inside_the_free_plan():
+    queries: list[str] = []
+
+    def handler(request):
+        queries.append(request.url.params["query"])
+        return httpx.Response(200, json={"data": []})
+
+    db = FakeDB()
+    roles = ["MERN Developer", "Python Developer", "React.js Developer"]
+    async with client_for(handler) as client:
+        source = jsearch(client, db=db, monthly_limit=100, daily_limit=4)
+        for _ in range(4):
+            await source.search(roles, [])
+        with pytest.raises(SourceSkipped, match="today's share"):
+            await source.search(roles, [])
+    assert [q.removesuffix(" jobs in India") for q in queries] == [*roles, "MERN Developer"]
+    assert await source.usage() == (4, 4)
+
+    async with client_for(handler) as client:
+        with pytest.raises(SourceSkipped, match="this month"):
+            await jsearch(client, db=db, monthly_limit=4, daily_limit=10).search(roles, [])
+    assert len(queries) == 4  # no request once a budget is used up
+
+
+async def test_jsearch_rapidapi_limit_is_a_skip_not_a_failure():
+    async with client_for(lambda r: httpx.Response(429, json={"message": "quota"})) as client:
+        with pytest.raises(SourceSkipped, match="limit"):
+            await jsearch(client).search(["Dev"], [])
 
 
 async def test_jsearch_without_key_is_skipped():
     async with client_for(lambda r: httpx.Response(200)) as client:
         with pytest.raises(SourceSkipped):
-            await JSearchSource(client, "").search(["Dev"], [])
+            await jsearch(client, key="").search(["Dev"], [])

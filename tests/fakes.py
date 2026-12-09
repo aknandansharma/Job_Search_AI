@@ -154,7 +154,14 @@ class FakeSource:
 def make_services(db: FakeDB | None = None, sources: list | None = None, min_score: int = 40, **extra: Any):
     """Services wired to an in-memory database and fake sources. `extra` sets other fields (mail_sender, ...)."""
     from app.config import get_settings
-    from app.db.repositories import JobRepository, MailRepository, ProfileRepository, StateRepository
+    from app.db.repositories import (
+        ApplicationRepository,
+        FileRepository,
+        JobRepository,
+        MailRepository,
+        ProfileRepository,
+        StateRepository,
+    )
     from app.services.container import Services
     from app.services.job_search import JobSearchService
 
@@ -170,7 +177,7 @@ def make_services(db: FakeDB | None = None, sources: list | None = None, min_sco
         job_search=JobSearchService(sources, jobs, state, min_score),
         source_labels={s.name: s.label for s in sources},
         mails=MailRepository(db),
-        **extra,
+        **{"applications": ApplicationRepository(db), "files": FileRepository(db), **extra},
     )
 
 

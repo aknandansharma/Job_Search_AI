@@ -8,7 +8,9 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, computed_field, field_validator
+from pydantic import BaseModel, ConfigDict, computed_field, field_validator, model_validator
+
+from app.services.recruiter_email import find_apply_email, is_usable_recipient
 
 DESCRIPTION_LIMIT = 4000  # guide says ~2,000; requirements often come later in the text
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")
@@ -32,6 +34,15 @@ def city_of(location: str) -> str:
     return location.split(",")[0].strip()
 
 
+class ApplyLink(BaseModel):
+    """One place to apply, e.g. the LinkedIn post or the company's own careers page."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    publisher: str = ""
+    url: str
+
+
 class Job(BaseModel):
     """One job, normalised from any source."""
 
@@ -51,11 +62,33 @@ class Job(BaseModel):
     description: str = ""
     tags: list[str] = []
     url: str
+    # Where the post was published (LinkedIn, Naukri.com, Indeed...) and the places to apply, best first.
+    publisher: str = ""
+    apply_links: list[ApplyLink] = []
+    # A recruiter address written in the post ("send your CV to hr@acme.com"); enables Apply by email.
+    apply_email: str | None = None
     posted_at: datetime
     score: int = 0
     matched_skills: list[str] = []
     status: JobStatus = JobStatus.NEW
     sent_at: datetime | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _find_apply_email(cls, data: Any) -> Any:
+        """Look for a recruiter address in the FULL description, before it is trimmed below.
+
+        A stored address that today's rules reject is dropped, so an old job never offers it.
+        """
+        if not isinstance(data, dict):
+            return data
+        stored = data.get("apply_email")
+        if stored:
+            return data if isinstance(stored, str) and is_usable_recipient(stored) else {**data, "apply_email": None}
+        text = data.get("description")
+        if isinstance(text, str) and "@" in text and (email := find_apply_email(text)):
+            data = {**data, "apply_email": email}
+        return data
 
     @field_validator("posted_at")
     @classmethod

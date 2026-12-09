@@ -9,7 +9,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, field_validator
 
 LIST_LIMITS: dict[str, int] = {
-    "primary_roles": 5,
+    "primary_roles": 8,
     "skills": 20,
     "keywords": 15,
     "preferred_locations": 10,

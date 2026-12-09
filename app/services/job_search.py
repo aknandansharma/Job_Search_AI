@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 from app.db.repositories import JobRepository, StateRepository
-from app.models.job import Job
+from app.models.job import Job, JobStatus
 from app.models.profile import Profile
 from app.services.matcher import score_job
 from app.sources.base import JobSource, SourceSkipped, describe_error, remote_region_ok
@@ -19,6 +19,8 @@ logger = logging.getLogger(__name__)
 MAX_JOBS_PER_RUN = 10
 DEFAULT_MAX_AGE_HOURS = 24
 LAST_RUN_KEY = "last_job_run"
+LIST_DAYS = 7  # the job list shows matches posted in the last week
+LIST_LIMIT = 10
 
 
 @dataclass
@@ -125,6 +127,20 @@ class JobSearchService:
 
     async def mark_sent(self, job: Job) -> None:
         await self._jobs.mark_sent(job)
+
+    async def recent_matches(self, profile: Profile, days: int = LIST_DAYS, limit: int = LIST_LIMIT) -> list[Job]:
+        """Your best matches from the last `days` days, shown before or not, that you haven't
+        applied to or dismissed. This is the job list: it is never empty while matches exist."""
+        since = datetime.now(UTC) - timedelta(days=days)
+        statuses = [JobStatus.NEW, JobStatus.SENT, JobStatus.SAVED]
+        jobs = [apply_score(j, profile) for j in await self._jobs.find_recent(since, statuses)]
+        matching = [j for j in jobs if j.score >= self._min_score]
+        matching.sort(key=lambda j: (j.score, j.posted_at), reverse=True)
+        return matching[:limit]
+
+    async def get_job(self, fingerprint: str, profile: Profile | None = None) -> Job | None:
+        job = await self._jobs.get_by_fingerprint(fingerprint)
+        return apply_score(job, profile) if job and profile else job
 
     async def _fetch_all(self, profile: Profile) -> tuple[list[Job], list[SourceReport]]:
         results = await asyncio.gather(
